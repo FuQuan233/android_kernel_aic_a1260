@@ -827,6 +827,8 @@ patternProperties:
     description: Shenzhen Jesurun Electronics Business Dept.
   "^jethome,.*":
     description: JetHome (IP Sokolov P.A.)
+  "^jiabo,.*":
+    description: Jiabo
   "^jianda,.*":
     description: Jiandangjing Technology Co., Ltd.
   "^jide,.*":

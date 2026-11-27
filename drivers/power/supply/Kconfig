@@ -53,6 +53,13 @@ config BATTERY_MT6350
 	  board battery curve to estimate capacity. Charger state is supplied
 	  by a separate power supply referenced in the device tree.
 
+config CHARGER_MT6323
+	tristate "MT6323 charger and battery gauge on the Jiabo Z1"
+	depends on MTK_PMIC_WRAP
+	help
+	  Support the MT6323 internal charger and estimate battery capacity
+	  using the MT6572 BSP software fuel gauge and PMIC AUXADC.
+
 config IP5XXX_POWER
 	tristate "Injoinic IP5xxx power bank IC driver"
 	depends on I2C

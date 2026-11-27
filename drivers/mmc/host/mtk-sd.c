@@ -79,6 +79,8 @@
 #define MSDC_PATCH_BIT2  0xb8
 #define MSDC_PAD_TUNE    0xec
 #define MSDC_PAD_TUNE0   0xf0
+#define MSDC_MT6572_DAT_RDDLY0  0xf0
+#define MSDC_MT6572_DAT_RDDLY1  0xf4
 #define PAD_DS_TUNE      0x188
 #define PAD_CMD_TUNE     0x18c
 #define EMMC51_CFG0	 0x204
@@ -449,6 +451,8 @@ struct mtk_mmc_compatible {
 	bool support_new_tx;
 	bool support_new_rx;
 	bool legacy_sync_fifo;
+	bool mt6572_timing;
+	u32 poll_timeout_us;
 };
 
 struct msdc_tune_para {
@@ -528,10 +532,18 @@ struct msdc_host {
 	u32 cq_ssc1_time;
 };
 
+static const struct mtk_mmc_compatible mt6572_compat = {
+	.clk_div_bits = 8,
+	.pad_tune_reg = MSDC_PAD_TUNE,
+	.mt6572_timing = true,
+	.poll_timeout_us = 20000,
+};
+
 static const struct mtk_mmc_compatible mt6580_compat = {
 	.clk_div_bits = 12,
 	.pad_tune_reg = MSDC_PAD_TUNE0,
 	.legacy_sync_fifo = true,
+	.poll_timeout_us = 20000,
 };
 
 static const struct mtk_mmc_compatible mt2701_compat = {
@@ -702,6 +714,7 @@ static const struct mtk_mmc_compatible mt8196_compat = {
 };
 
 static const struct of_device_id msdc_of_ids[] = {
+	{ .compatible = "mediatek,mt6572-mmc", .data = &mt6572_compat },
 	{ .compatible = "mediatek,mt6580-mmc", .data = &mt6580_compat },
 	{ .compatible = "mediatek,mt2701-mmc", .data = &mt2701_compat},
 	{ .compatible = "mediatek,mt2712-mmc", .data = &mt2712_compat},
@@ -756,7 +769,7 @@ static void sdr_get_field(void __iomem *reg, u32 field, u32 *val)
 static void msdc_reset_hw(struct msdc_host *host)
 {
 	u32 val;
-	u32 timeout = host->dev_comp->legacy_sync_fifo ? 20000 : 0;
+	u32 timeout = host->dev_comp->poll_timeout_us;
 
 	sdr_set_bits(host->base + MSDC_CFG, MSDC_CFG_RST);
 	if (readl_poll_timeout_atomic(host->base + MSDC_CFG, val,
@@ -1087,7 +1100,7 @@ static void msdc_set_mclk(struct msdc_host *host, unsigned char timing, u32 hz)
 	clk_prepare_enable(host->src_clk_cg);
 	if (readl_poll_timeout(host->base + MSDC_CFG, val,
 			       (val & MSDC_CFG_CKSTB), 1,
-			       host->dev_comp->legacy_sync_fifo ? 20000 : 0)) {
+			       host->dev_comp->poll_timeout_us)) {
 		dev_err(host->dev, "Clock failed to stabilize: cfg=%08x\n", val);
 		sdr_set_bits(host->base + MSDC_INTEN, flags);
 		return;
@@ -1664,7 +1677,7 @@ static int msdc_ops_switch_volt(struct mmc_host *mmc, struct mmc_ios *ios)
 	struct msdc_host *host = mmc_priv(mmc);
 	int ret;
 
-	/* LK owns the pad voltage until the MT6580 pinctrl/PMIC port is ready. */
+	/* Retain the I/O voltage configured by firmware. */
 	if (host->firmware_pins)
 		return ios->signal_voltage == MMC_SIGNAL_VOLTAGE_330 ? 0 : -EINVAL;
 
@@ -1919,6 +1932,19 @@ static void msdc_init_hw(struct msdc_host *host)
 		sdr_clr_bits(host->base + SDC_CFG, SDC_CFG_INSWKUP);
 		sdr_clr_bits(host->base + MSDC_PS, MSDC_PS_CDEN);
 		sdr_clr_bits(host->base + MSDC_INTEN, MSDC_INTEN_CDSC);
+	}
+
+	if (host->dev_comp->mt6572_timing) {
+		/* MSDC0 uses the original pad and synchronous sampling registers. */
+		writel(0, host->base + MSDC_PAD_TUNE);
+		writel(MSDC_IOCON_DDLSEL, host->base + MSDC_IOCON);
+		writel(0, host->base + MSDC_MT6572_DAT_RDDLY0);
+		writel(0, host->base + MSDC_MT6572_DAT_RDDLY1);
+		writel(0xffff0009, host->base + MSDC_PATCH_BIT1);
+		sdr_set_bits(host->base + MSDC_PATCH_BIT, MSDC_PATCH_BIT_DECRCTMO);
+		sdr_set_bits(host->base + SDC_CFG, SDC_CFG_SDIO);
+		sdr_clr_bits(host->base + SDC_CFG, SDC_CFG_SDIOIDE | SDC_CFG_BUSWIDTH);
+		goto save_timing;
 	}
 
 	if (host->dev_comp->legacy_sync_fifo) {
@@ -3113,7 +3139,8 @@ static int msdc_drv_probe(struct platform_device *pdev)
 	if (host->irq < 0)
 		return host->irq;
 
-	host->firmware_pins = host->dev_comp->legacy_sync_fifo &&
+	host->firmware_pins = (host->dev_comp->legacy_sync_fifo ||
+			      host->dev_comp->mt6572_timing) &&
 		of_property_read_bool(pdev->dev.of_node, "mediatek,firmware-pins");
 	if (host->firmware_pins) {
 		if (!(mmc->caps & MMC_CAP_NONREMOVABLE) ||
@@ -3164,6 +3191,8 @@ pins_ready:
 
 	host->dev = &pdev->dev;
 	host->src_clk_freq = clk_get_rate(host->src_clk);
+	if (host->dev_comp->mt6572_timing && !host->src_clk_freq)
+		return dev_err_probe(&pdev->dev, -EINVAL, "Invalid MSDC clock rate\n");
 	/* Set host parameters to mmc */
 	mmc->ops = &mt_msdc_ops;
 	if (host->dev_comp->clk_div_bits == 8)

@@ -965,6 +965,13 @@ config DRM_PANEL_SITRONIX_ST7703
 	  Touch input support is provided by the goodix driver and needs to be
 	  selected separately.
 
+config DRM_PANEL_JIABO_Z1
+	tristate "Jiabo Z1 Sitronix ST7785M DSI panel"
+	depends on OF && DRM_MIPI_DSI && RESET_CONTROLLER
+	select DRM_KMS_HELPER
+	help
+	  240x320 single-lane Sitronix ST7785M LCD panel in the Jiabo Z1.
+
 config DRM_PANEL_SITRONIX_ST7789V
 	tristate "Sitronix ST7789V panel"
 	depends on OF && SPI

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0
 obj-$(CONFIG_COMMON_CLK_MEDIATEK) += clk-mtk.o clk-pll.o clk-gate.o clk-apmixed.o clk-cpumux.o reset.o clk-mux.o
 obj-$(CONFIG_COMMON_CLK_MEDIATEK_FHCTL) += clk-fhctl.o clk-pllfh.o
+obj-$(CONFIG_COMMON_CLK_MT6572) += clk-mt6572-topckgen.o
 obj-$(CONFIG_COMMON_CLK_MT6580_USB) += clk-mt6580-usb.o
 obj-$(CONFIG_COMMON_CLK_MT6580_USB) += clk-mt6580-mm.o clk-mt6580-ddr.o clk-mt6580-img.o
 

@@ -23,6 +23,13 @@ properties:
 
   pwm-names: true
 
+  default-state:
+    const: keep
+    description:
+      Preserve the firmware's PWM output until brightness or power is
+      explicitly changed. Only supported when the PWM controls the backlight
+      directly, without a separate supply or enable GPIO.
+
   power-supply:
     description: regulator for supply voltage
 
@@ -52,6 +59,10 @@ properties:
 dependencies:
   default-brightness-level: [brightness-levels]
   num-interpolated-steps: [brightness-levels]
+  default-state:
+    properties:
+      enable-gpios: false
+      power-supply: false
 
 required:
   - compatible

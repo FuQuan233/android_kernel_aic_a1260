@@ -29,6 +29,7 @@ properties:
           - const: mediatek,mt2712
       - items:
           - enum:
+              - jiabo,z1
               - jty,d101
               - lenovo,a369i
           - const: mediatek,mt6572

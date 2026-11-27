@@ -17,6 +17,7 @@ properties:
     oneOf:
       - enum:
           - mediatek,mt2712-pwm
+          - mediatek,mt6572-pwm
           - mediatek,mt6795-pwm
           - mediatek,mt6991-pwm
           - mediatek,mt7622-pwm

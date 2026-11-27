@@ -57,6 +57,16 @@ config DRM_SIMPLEDRM
 	  On x86 BIOS or UEFI systems, you should also select SYSFB_SIMPLEFB
 	  to use UEFI and VESA framebuffers.
 
+config DRM_MT6572_LK_DSI
+	tristate "MediaTek MT6572 bootloader-initialized DSI"
+	depends on DRM_SIMPLEDRM && OF
+	depends on MACH_MT6572 || COMPILE_TEST
+	select DRM_MIPI_DSI
+	select DRM_PANEL
+	help
+	  Initialize a panel over an existing LK display pipeline, so that
+	  simpledrm can keep using the bootloader framebuffer.
+
 config DRM_VESADRM
 	tristate "VESA framebuffer driver"
 	depends on DRM && MMU && X86 && (!SYSFB_SIMPLEFB || COMPILE_TEST)

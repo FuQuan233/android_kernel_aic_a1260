@@ -91,6 +91,7 @@ static const struct mtk_pmic_regs mt6323_regs = {
 		MTK_PMIC_KEYS_REGS(MT6323_CHRSTATUS,
 		0x4, MT6323_INT_MISC_CON, 0x8, MTK_PMIC_HOMEKEY_RST),
 	.pmic_rst_reg = MT6323_TOP_RST_MISC,
+	.toggle_intsel = true,
 	.rst_lprst_mask = MTK_PMIC_RST_DU_MASK,
 };
 
@@ -228,7 +229,7 @@ static irqreturn_t mtk_pmic_keys_irq_handler_thread(int irq, void *data)
 	key_deb &= info->regs->deb_mask;
 
 	pressed = !key_deb;
-	/* MT6350 has one IRQ per key; select the opposite transition next. */
+	/* Select the opposite transition on PMICs with an edge selector. */
 	if (info->keys->toggle_intsel)
 		regmap_update_bits(info->keys->regmap, info->regs->intsel_reg,
 			info->regs->intsel_mask, pressed ? info->regs->intsel_mask : 0);

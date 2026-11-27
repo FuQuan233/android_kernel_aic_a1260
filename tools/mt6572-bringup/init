@@ -1,0 +1,51 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+export PATH=/bin
+export HOME=/
+export TERM=vt100
+export PS1='z1# '
+
+busybox mount -t devtmpfs devtmpfs /dev
+busybox mount -t proc proc /proc
+busybox mount -t sysfs sysfs /sys
+
+if [ -d /sys/fs/pstore ]; then
+	busybox mount -t pstore pstore /sys/fs/pstore
+fi
+
+setup_configfs_acm()
+(
+	set -e
+	busybox mkdir -p /config
+	busybox mount -t configfs configfs /config
+	busybox mkdir /config/usb_gadget/rescue
+	cd /config/usb_gadget/rescue
+	echo 0x0525 >idVendor
+	echo 0xa4a7 >idProduct
+	busybox mkdir strings/0x409 configs/c.1 functions/acm.rescue
+	echo 'Jiabo Z1 diagnostics' >strings/0x409/product
+	busybox ln -s functions/acm.rescue configs/c.1/acm.rescue
+
+	while :; do
+		for udc in /sys/class/udc/*; do
+			if [ -e "$udc" ] && echo "${udc##*/}" >UDC; then
+				exit 0
+			fi
+		done
+		busybox sleep 1
+	done
+)
+
+tty=/dev/ttyGS0
+if [ ! -c "$tty" ] && [ -d /sys/kernel/config ]; then
+	setup_configfs_acm
+fi
+
+while :; do
+	if [ -c "$tty" ]; then
+		busybox stty -F "$tty" sane clocal -hupcl -crtscts icrnl onlcr
+		busybox setsid -c /bin/sh -i <>"$tty" >&0 2>&0
+	fi
+	busybox sleep 1
+done

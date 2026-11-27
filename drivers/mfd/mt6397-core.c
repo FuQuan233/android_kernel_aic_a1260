@@ -480,7 +480,7 @@ static const struct platform_device_id mt6397_id[] = {
 MODULE_DEVICE_TABLE(platform, mt6397_id);
 
 static const struct dev_pm_ops mt6397_pm_ops = {
-	LATE_SYSTEM_SLEEP_PM_OPS(mt6350_irq_suspend_late, mt6350_irq_resume_early)
+	LATE_SYSTEM_SLEEP_PM_OPS(mt6397_irq_suspend_late, mt6397_irq_resume_early)
 };
 
 static struct platform_driver mt6397_driver = {

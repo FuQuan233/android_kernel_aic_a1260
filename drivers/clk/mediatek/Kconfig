@@ -18,6 +18,14 @@ config COMMON_CLK_MEDIATEK_FHCTL
 	  This driver supports MediaTek frequency hopping and
 	  spread spectrum clocking features.
 
+config COMMON_CLK_MT6572
+	tristate "MT6572 clock controller"
+	depends on MACH_MT6572 || COMPILE_TEST
+	select COMMON_CLK_MEDIATEK
+	help
+	  Control the MT6572 TOPCKGEN USB gate and expose the 48 MHz
+	  reference derived from the firmware-configured UNIVPLL.
+
 config COMMON_CLK_MT6580_USB
 	bool "MT6580 CPU, peripheral and display clock subset"
 	depends on ARCH_MEDIATEK || COMPILE_TEST

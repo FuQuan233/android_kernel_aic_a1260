@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+export PATH=/bin
+
+# Only local bring-up images with host public keys have this wrapper.
+if busybox mount -t devtmpfs devtmpfs /dev; then
+	for attempt in 1 2 3 4 5; do
+		[ -b /dev/mmcblk0p6 ] && break
+		busybox sleep 1
+	done
+	if busybox mount -t ext4 -o noatime /dev/mmcblk0p6 /userdata; then
+		if [ ! -d /userdata/misc ]; then
+			busybox mkdir -m 1771 /userdata/misc
+			busybox chown 1000:9998 /userdata/misc
+		fi
+		keys=/userdata/misc/adb/adb_keys
+		busybox mkdir -p -m 2750 /userdata/misc/adb
+		busybox chown 1000:2000 /userdata/misc/adb
+		while IFS= read -r key; do
+			[ -n "$key" ] || continue
+			if ! busybox grep -qFx -e "$key" "$keys" 2>/dev/null; then
+				printf '%s\n' "$key" >>"$keys"
+			fi
+		done < /adbkey.pub
+		busybox chown 1000:2000 "$keys"
+		busybox chmod 0640 "$keys"
+		busybox umount /userdata
+	fi
+	busybox umount /dev
+fi
+
+exec /init.android

@@ -46,7 +46,13 @@ config PINCTRL_MTK_PARIS
 	select EINT_MTK
 	select PINCTRL_MTK_V2
 
-# For MIPS SoCs
+config PINCTRL_MT6572
+	tristate "MediaTek MT6572 pin control"
+	depends on OF
+	select PINCTRL_MTK_PARIS
+	help
+	  GPIO, pin multiplexing and external interrupts for MediaTek MT6572.
+
 config PINCTRL_MT6580
 	tristate "MediaTek MT6580 pin control"
 	depends on OF

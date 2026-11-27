@@ -1314,6 +1314,7 @@ enum pmic_type {
 
 enum pwrap_type {
 	PWRAP_MT2701,
+	PWRAP_MT6572,
 	PWRAP_MT6765,
 	PWRAP_MT6779,
 	PWRAP_MT6795,
@@ -1852,6 +1853,7 @@ static int pwrap_init_cipher(struct pmic_wrapper *wrp)
 	case PWRAP_MT7622:
 		pwrap_writel(wrp, 0, PWRAP_CIPHER_EN);
 		break;
+	case PWRAP_MT6572:
 	case PWRAP_MT6873:
 	case PWRAP_MT8183:
 	case PWRAP_MT8195:
@@ -2277,6 +2279,12 @@ static const struct pmic_wrapper_type pwrap_mt2701 = {
 	.init_soc_specific = pwrap_mt2701_init_soc_specific,
 };
 
+static const struct pmic_wrapper_type pwrap_mt6572 = {
+	/* The firmware-initialized WACS2 channel uses the same offsets. */
+	.regs = mt2701_regs,
+	.type = PWRAP_MT6572,
+};
+
 static const struct pmic_wrapper_type pwrap_mt6765 = {
 	.regs = mt6765_regs,
 	.type = PWRAP_MT6765,
@@ -2446,6 +2454,7 @@ static const struct pmic_wrapper_type pwrap_mt8186 = {
 
 static const struct of_device_id of_pwrap_match_tbl[] = {
 	{ .compatible = "mediatek,mt2701-pwrap", .data = &pwrap_mt2701 },
+	{ .compatible = "mediatek,mt6572-pwrap", .data = &pwrap_mt6572 },
 	{ .compatible = "mediatek,mt6765-pwrap", .data = &pwrap_mt6765 },
 	{ .compatible = "mediatek,mt6779-pwrap", .data = &pwrap_mt6779 },
 	{ .compatible = "mediatek,mt6795-pwrap", .data = &pwrap_mt6795 },
@@ -2463,6 +2472,33 @@ static const struct of_device_id of_pwrap_match_tbl[] = {
 };
 MODULE_DEVICE_TABLE(of, of_pwrap_match_tbl);
 
+static int pwrap_register_children(struct pmic_wrapper *wrp)
+{
+	wrp->regmap = devm_regmap_init(wrp->dev, NULL, wrp, wrp->slave->regops->regmap);
+	if (IS_ERR(wrp->regmap))
+		return PTR_ERR(wrp->regmap);
+
+	return devm_of_platform_populate(wrp->dev);
+}
+
+static int pwrap_mt6572_handoff(struct pmic_wrapper *wrp)
+{
+	u32 test;
+	int ret;
+
+	if (!pwrap_readl(wrp, PWRAP_INIT_DONE2) ||
+	    !(pwrap_readl(wrp, PWRAP_WACS2_RDATA) & PWRAP_STATE_INIT_DONE0))
+		return dev_err_probe(wrp->dev, -ENODEV, "firmware PMIC link is inactive\n");
+
+	ret = pwrap_read(wrp, wrp->slave->dew_regs[PWRAP_DEW_READ_TEST], &test);
+	if (ret)
+		return dev_err_probe(wrp->dev, ret, "firmware PMIC link read failed\n");
+	if (test != PWRAP_DEW_READ_TEST_VAL)
+		return dev_err_probe(wrp->dev, -ENODEV, "invalid PMIC read test: %#x\n", test);
+
+	return pwrap_register_children(wrp);
+}
+
 static int pwrap_probe(struct platform_device *pdev)
 {
 	int ret, irq;
@@ -2470,14 +2506,16 @@ static int pwrap_probe(struct platform_device *pdev)
 	struct pmic_wrapper *wrp;
 	struct clk_bulk_data *clk;
 	struct device_node *np = pdev->dev.of_node;
+	const struct pmic_wrapper_type *master = of_device_get_match_data(&pdev->dev);
 	const struct of_device_id *of_slave_id = NULL;
 
-	if (np->child)
-		of_slave_id = of_match_node(of_slave_match_tbl, np->child);
-
-	if (!of_slave_id) {
-		dev_dbg(&pdev->dev, "slave pmic should be defined in dts\n");
-		return -EINVAL;
+	if (master->type != PWRAP_MT6572) {
+		if (np->child)
+			of_slave_id = of_match_node(of_slave_match_tbl, np->child);
+		if (!of_slave_id) {
+			dev_dbg(&pdev->dev, "slave pmic should be defined in dts\n");
+			return -EINVAL;
+		}
 	}
 
 	wrp = devm_kzalloc(&pdev->dev, sizeof(*wrp), GFP_KERNEL);
@@ -2486,13 +2524,15 @@ static int pwrap_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, wrp);
 
-	wrp->master = of_device_get_match_data(&pdev->dev);
-	wrp->slave = of_slave_id->data;
+	wrp->master = master;
+	wrp->slave = of_slave_id ? of_slave_id->data : &pmic_mt6323;
 	wrp->dev = &pdev->dev;
 
 	wrp->base = devm_platform_ioremap_resource_byname(pdev, "pwrap");
 	if (IS_ERR(wrp->base))
 		return PTR_ERR(wrp->base);
+	if (master->type == PWRAP_MT6572)
+		return pwrap_mt6572_handoff(wrp);
 
 	if (HAS_CAP(wrp->master->caps, PWRAP_CAP_RESET)) {
 		wrp->rstc = devm_reset_control_get(wrp->dev, "pwrap");
@@ -2588,18 +2628,7 @@ static int pwrap_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	wrp->regmap = devm_regmap_init(wrp->dev, NULL, wrp, wrp->slave->regops->regmap);
-	if (IS_ERR(wrp->regmap))
-		return PTR_ERR(wrp->regmap);
-
-	ret = of_platform_populate(np, NULL, NULL, wrp->dev);
-	if (ret) {
-		dev_dbg(wrp->dev, "failed to create child devices at %pOF\n",
-				np);
-		return ret;
-	}
-
-	return 0;
+	return pwrap_register_children(wrp);
 }
 
 static struct platform_driver pwrap_drv = {

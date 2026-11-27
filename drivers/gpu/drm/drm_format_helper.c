@@ -593,6 +593,30 @@ void drm_fb_xrgb8888_to_rgb565(struct iosys_map *dst, const unsigned int *dst_pi
 }
 EXPORT_SYMBOL(drm_fb_xrgb8888_to_rgb565);
 
+static u32 drm_pixel_xbgr8888_to_rgb565(u32 pix)
+{
+	return drm_pixel_xrgb8888_to_rgb565(drm_pixel_xrgb8888_to_xbgr8888(pix));
+}
+
+static void drm_fb_xbgr8888_to_rgb565_line(void *dbuf, const void *sbuf,
+					 unsigned int pixels)
+{
+	drm_fb_xfrm_line_32to16(dbuf, sbuf, pixels, drm_pixel_xbgr8888_to_rgb565);
+}
+
+static void drm_fb_xbgr8888_to_rgb565(struct iosys_map *dst,
+				    const unsigned int *dst_pitch,
+				    const struct iosys_map *src,
+				    const struct drm_framebuffer *fb,
+				    const struct drm_rect *clip,
+				    struct drm_format_conv_state *state)
+{
+	static const u8 dst_pixsize[DRM_FORMAT_MAX_PLANES] = { 2 };
+
+	drm_fb_xfrm(dst, dst_pitch, dst_pixsize, src, fb, clip, false, state,
+		    drm_fb_xbgr8888_to_rgb565_line);
+}
+
 static void drm_fb_xrgb8888_to_rgb565be_line(void *dbuf, const void *sbuf,
 					     unsigned int pixels)
 {
@@ -1205,6 +1229,10 @@ int drm_fb_blit(struct iosys_map *dst, const unsigned int *dst_pitch, uint32_t d
 		return 0;
 	} else if (fb_format == (dst_format & ~DRM_FORMAT_BIG_ENDIAN)) {
 		drm_fb_swab(dst, dst_pitch, src, fb, clip, false, state);
+		return 0;
+	} else if (dst_format == DRM_FORMAT_RGB565 &&
+		   (fb_format == DRM_FORMAT_XBGR8888 || fb_format == DRM_FORMAT_ABGR8888)) {
+		drm_fb_xbgr8888_to_rgb565(dst, dst_pitch, src, fb, clip, state);
 		return 0;
 	} else if (fb_format == DRM_FORMAT_XRGB8888) {
 		if (dst_format == DRM_FORMAT_RGB565) {

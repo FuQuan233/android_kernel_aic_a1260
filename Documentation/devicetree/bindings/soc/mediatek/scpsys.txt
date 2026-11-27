@@ -15,10 +15,12 @@ power/power-domain.yaml. It provides the power domains defined in
 - include/dt-bindings/power/mt2701-power.h
 - include/dt-bindings/power/mt2712-power.h
 - include/dt-bindings/power/mt7622-power.h
+- include/dt-bindings/power/mt6572-power.h (MFG)
 - include/dt-bindings/power/mt6580-power.h (MFG, DISP, ISP, MD1)
 
 Required properties:
 - compatible: Should be one of:
+	- "mediatek,mt6572-scpsys"
 	- "mediatek,mt6580-scpsys"
 	- "mediatek,mt2701-scpsys"
 	- "mediatek,mt2712-scpsys"
@@ -37,6 +39,7 @@ Required properties:
                       These are clocks which hardware needs to be
                       enabled before enabling certain power domains.
 	Required clocks for MT2701 or MT7623: "mm", "mfg", "ethif"
+	Required clocks for MT6572: "mfg"
 	Required clocks for MT6580: "mm" (MPLL_D5), "mfg" (MFG bus gate),
 	                           "smi" (display memory bus)
 	Required clocks for MT2712: "mm", "mfg", "venc", "jpgdec", "audio", "vdec"

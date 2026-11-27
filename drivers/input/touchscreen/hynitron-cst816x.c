@@ -11,12 +11,15 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
+#include <linux/input/touchscreen.h>
 #include <linux/unaligned.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
 
 #define CST816X_RD_REG		0x01
 #define CST816X_NUM_KEYS	5
+#define CST836U_REPORT_REG	0x00
+#define CST836U_CHIP_ID_REG	0xaa
 
 struct cst816x_touch {
 	u8 gest;
@@ -29,8 +32,10 @@ struct cst816x_priv {
 	struct i2c_client *client;
 	struct gpio_desc *reset;
 	struct input_dev *input;
+	struct touchscreen_properties prop;
 	unsigned int keycode[CST816X_NUM_KEYS];
 	unsigned int keycodemax;
+	bool is_cst836u;
 };
 
 static int cst816x_parse_keycodes(struct device *dev, struct cst816x_priv *priv)
@@ -85,7 +90,7 @@ static int cst816x_i2c_read_register(struct cst816x_priv *priv, u8 reg,
 	ret = i2c_transfer(priv->client->adapter, xfer, ARRAY_SIZE(xfer));
 	if (ret != ARRAY_SIZE(xfer)) {
 		error = ret < 0 ? ret : -EIO;
-		dev_err(&priv->client->dev, "i2c rx err: %d\n", error);
+		dev_err_ratelimited(&priv->client->dev, "i2c rx err: %d\n", error);
 		return error;
 	}
 
@@ -133,7 +138,8 @@ static int cst816x_register_input(struct cst816x_priv *priv)
 	if (!priv->input)
 		return -ENOMEM;
 
-	priv->input->name = "Hynitron CST816x Series Touchscreen";
+	priv->input->name = priv->is_cst836u ? "Hynitron CST836U Touchscreen" :
+					      "Hynitron CST816x Series Touchscreen";
 	priv->input->phys = "input/ts";
 	priv->input->id.bustype = BUS_I2C;
 
@@ -141,7 +147,11 @@ static int cst816x_register_input(struct cst816x_priv *priv)
 
 	input_set_abs_params(priv->input, ABS_X, 0, 240, 0, 0);
 	input_set_abs_params(priv->input, ABS_Y, 0, 240, 0, 0);
+	touchscreen_parse_properties(priv->input, false, &priv->prop);
 	input_set_capability(priv->input, EV_KEY, BTN_TOUCH);
+
+	if (priv->is_cst836u)
+		__set_bit(INPUT_PROP_DIRECT, priv->input->propbit);
 
 	priv->input->keycode = priv->keycode;
 	priv->input->keycodesize = sizeof(priv->keycode[0]);
@@ -160,9 +170,40 @@ static int cst816x_register_input(struct cst816x_priv *priv)
 static void cst816x_reset(struct cst816x_priv *priv)
 {
 	gpiod_set_value_cansleep(priv->reset, 1);
-	msleep(50);
+	msleep(priv->is_cst836u ? 20 : 50);
 	gpiod_set_value_cansleep(priv->reset, 0);
-	msleep(100);
+	msleep(priv->is_cst836u ? 200 : 100);
+}
+
+static void cst836u_report_touch(struct cst816x_priv *priv)
+{
+	u8 report[7];
+
+	if (cst816x_i2c_read_register(priv, CST836U_REPORT_REG, report,
+				     sizeof(report)))
+		return;
+
+	if (report[0] & GENMASK(6, 4))
+		return;
+
+	/*
+	 * The Z1's CST836U sometimes sets an up flag while the contact count
+	 * is still nonzero. Use the count to determine contact state.
+	 */
+	if (report[2] & GENMASK(3, 0)) {
+		unsigned int x = get_unaligned_be16(report + 3) & GENMASK(11, 0);
+		unsigned int y = get_unaligned_be16(report + 5) & GENMASK(11, 0);
+
+		if (x > priv->prop.max_x || y > priv->prop.max_y)
+			return;
+
+		touchscreen_report_pos(priv->input, &priv->prop, x, y, false);
+		input_report_key(priv->input, BTN_TOUCH, 1);
+	} else {
+		input_report_key(priv->input, BTN_TOUCH, 0);
+	}
+
+	input_sync(priv->input);
 }
 
 static irqreturn_t cst816x_irq_cb(int irq, void *cookie)
@@ -170,11 +211,16 @@ static irqreturn_t cst816x_irq_cb(int irq, void *cookie)
 	struct cst816x_priv *priv = cookie;
 	struct cst816x_touch tch;
 
+	if (priv->is_cst836u) {
+		cst836u_report_touch(priv);
+		return IRQ_HANDLED;
+	}
+
 	if (!cst816x_process_touch(priv, &tch))
 		return IRQ_HANDLED;
 
-	input_report_abs(priv->input, ABS_X, tch.abs_x);
-	input_report_abs(priv->input, ABS_Y, tch.abs_y);
+	touchscreen_report_pos(priv->input, &priv->prop, tch.abs_x, tch.abs_y,
+			       false);
 
 	if (tch.gest)
 		input_report_key(priv->input,
@@ -199,6 +245,7 @@ static int cst816x_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	priv->client = client;
+	priv->is_cst836u = (bool)i2c_get_match_data(client);
 
 	priv->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(priv->reset))
@@ -208,9 +255,19 @@ static int cst816x_probe(struct i2c_client *client)
 	if (priv->reset)
 		cst816x_reset(priv);
 
-	error = cst816x_parse_keycodes(dev, priv);
-	if (error)
-		dev_warn(dev, "no gestures found in dt\n");
+	if (priv->is_cst836u) {
+		u8 id;
+
+		error = cst816x_i2c_read_register(priv, CST836U_CHIP_ID_REG, &id,
+						 sizeof(id));
+		if (error)
+			return dev_err_probe(dev, error, "cannot read CST836U ID\n");
+		dev_info(dev, "CST836U chip ID 0x%02x\n", id);
+	} else {
+		error = cst816x_parse_keycodes(dev, priv);
+		if (error)
+			dev_warn(dev, "no gestures found in dt\n");
+	}
 
 	error = cst816x_register_input(priv);
 	if (error)
@@ -227,12 +284,14 @@ static int cst816x_probe(struct i2c_client *client)
 
 static const struct i2c_device_id cst816x_id[] = {
 	{ .name = "cst816s", 0 },
+	{ .name = "cst836u", 1 },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, cst816x_id);
 
 static const struct of_device_id cst816x_of_match[] = {
 	{ .compatible = "hynitron,cst816s", },
+	{ .compatible = "hynitron,cst836u", .data = (void *)1 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, cst816x_of_match);

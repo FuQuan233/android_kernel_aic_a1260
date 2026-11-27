@@ -142,10 +142,11 @@ static int mt6397_irq_pm_notifier(struct notifier_block *notifier,
 
 	switch (pm_event) {
 	case PM_SUSPEND_PREPARE:
-		/* MT6350 children arm their wake IRQs in ->suspend(). Apply
+		/* MT6323 and MT6350 children arm wake IRQs in ->suspend(). Apply
 		 * their mask in the parent's late phase, after those callbacks.
 		 */
-		if (chip->chip_id == MT6350_CHIP_ID) {
+		if (chip->chip_id == MT6323_CHIP_ID ||
+		    chip->chip_id == MT6350_CHIP_ID) {
 			enable_irq_wake(chip->irq);
 			break;
 		}
@@ -160,7 +161,8 @@ static int mt6397_irq_pm_notifier(struct notifier_block *notifier,
 		break;
 
 	case PM_POST_SUSPEND:
-		if (chip->chip_id == MT6350_CHIP_ID) {
+		if (chip->chip_id == MT6323_CHIP_ID ||
+		    chip->chip_id == MT6350_CHIP_ID) {
 			disable_irq_wake(chip->irq);
 			break;
 		}
@@ -181,12 +183,12 @@ static int mt6397_irq_pm_notifier(struct notifier_block *notifier,
 	return NOTIFY_DONE;
 }
 
-int mt6350_irq_suspend_late(struct device *dev)
+int mt6397_irq_suspend_late(struct device *dev)
 {
 	struct mt6397_chip *chip = dev_get_drvdata(dev);
 	int i, ret;
 
-	if (chip->chip_id != MT6350_CHIP_ID)
+	if (chip->chip_id != MT6323_CHIP_ID && chip->chip_id != MT6350_CHIP_ID)
 		return 0;
 	for (i = 0; i < 2; i++) {
 		ret = regmap_write(chip->regmap, chip->int_con[i], chip->wake_mask[i]);
@@ -196,12 +198,12 @@ int mt6350_irq_suspend_late(struct device *dev)
 	return 0;
 }
 
-int mt6350_irq_resume_early(struct device *dev)
+int mt6397_irq_resume_early(struct device *dev)
 {
 	struct mt6397_chip *chip = dev_get_drvdata(dev);
 	int i, ret;
 
-	if (chip->chip_id != MT6350_CHIP_ID)
+	if (chip->chip_id != MT6323_CHIP_ID && chip->chip_id != MT6350_CHIP_ID)
 		return 0;
 	for (i = 0; i < 2; i++) {
 		ret = regmap_write(chip->regmap, chip->int_con[i], chip->irq_masks_cur[i]);
@@ -233,6 +235,10 @@ int mt6397_irq_init(struct mt6397_chip *chip)
 		chip->int_con[1] = MT6323_INT_CON1;
 		chip->int_status[0] = MT6323_INT_STATUS0;
 		chip->int_status[1] = MT6323_INT_STATUS1;
+		ret = regmap_update_bits(chip->regmap, MT6323_TOP_CKPDN0,
+					 BIT(10), 0);
+		if (ret)
+			return ret;
 		break;
 	case MT6328_CHIP_ID:
 		chip->int_con[0] = MT6328_INT_CON0;

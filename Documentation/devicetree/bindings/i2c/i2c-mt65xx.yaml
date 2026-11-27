@@ -12,6 +12,19 @@ description:
 
 allOf:
   - $ref: /schemas/i2c/i2c-controller.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6572-i2c
+    then:
+      properties:
+        reg:
+          minItems: 3
+    else:
+      properties:
+        reg:
+          maxItems: 2
 
 maintainers:
   - Qii Wang <qii.wang@mediatek.com>
@@ -20,6 +33,7 @@ properties:
   compatible:
     oneOf:
       - const: mediatek,mt2712-i2c
+      - const: mediatek,mt6572-i2c
       - const: mediatek,mt6577-i2c
       - const: mediatek,mt6580-i2c
       - const: mediatek,mt6589-i2c
@@ -64,9 +78,11 @@ properties:
           - const: mediatek,mt8192-i2c
 
   reg:
+    minItems: 2
     items:
       - description: Physical base address
-      - description: DMA base address
+      - description: DMA base address or TX channel on MT6572
+      - description: RX DMA channel base address on MT6572
 
   interrupts:
     maxItems: 1

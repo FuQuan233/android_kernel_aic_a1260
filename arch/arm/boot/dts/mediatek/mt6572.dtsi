@@ -3,8 +3,11 @@
  * Copyright (c) 2025 Max Shevchenko <wctrl@proton.me>
  */
 
+#include <dt-bindings/clock/mediatek,mt6572-clk.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/power/mt6572-power.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/phy/phy.h>
 
 / {
 	#address-cells = <1>;
@@ -46,11 +49,90 @@
 		#clock-cells = <0>;
 	};
 
-	soc {
+	univpll: clock-univpll {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <1248000000>;
+	};
+
+	soc: soc {
 		#address-cells = <1>;
 		#size-cells = <1>;
 		compatible = "simple-bus";
 		ranges;
+
+		topckgen: clock-controller@10000000 {
+			compatible = "mediatek,mt6572-topckgen", "syscon";
+			reg = <0x10000000 0x1000>;
+			clocks = <&univpll>, <&uart_clk>;
+			clock-names = "univpll", "clk26m";
+			#clock-cells = <1>;
+			status = "disabled";
+		};
+
+		infracfg: syscon@10001000 {
+			compatible = "mediatek,mt6572-infracfg", "syscon";
+			reg = <0x10001000 0x1000>;
+		};
+
+		scpsys: power-controller@10006000 {
+			compatible = "mediatek,mt6572-scpsys";
+			reg = <0x10006000 0x1000>;
+			#power-domain-cells = <1>;
+			infracfg = <&infracfg>;
+			clocks = <&topckgen CLK_TOP_MFG_MM>;
+			clock-names = "mfg";
+			status = "disabled";
+		};
+
+		mfgcfg: syscon@13000000 {
+			compatible = "mediatek,mt6572-mfgcfg", "syscon";
+			reg = <0x13000000 0x1000>;
+		};
+
+		gpu: gpu@13010000 {
+			compatible = "mediatek,mt6572-mali", "arm,mali-400";
+			reg = <0x13010000 0x10000>;
+			interrupts = <GIC_SPI 114 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 115 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 116 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 117 IRQ_TYPE_LEVEL_LOW>;
+			interrupt-names = "gp", "gpmmu", "pp0", "ppmmu0";
+			clocks = <&topckgen CLK_TOP_MFG_MM>, <&topckgen CLK_TOP_MFG_MM>;
+			clock-names = "bus", "core";
+			power-domains = <&scpsys MT6572_POWER_DOMAIN_MFG>;
+			mediatek,mfgcfg = <&mfgcfg>;
+			status = "disabled";
+		};
+
+		pio: pinctrl@10005000 {
+			compatible = "mediatek,mt6572-pinctrl";
+			reg = <0x10005000 0x1000>,
+			      <0x10208000 0x1000>,
+			      <0x10209000 0x1000>,
+			      <0x1020a000 0x1000>,
+			      <0x1020b000 0x1000>,
+			      <0x1000b000 0x1000>;
+			reg-names = "gpio", "iocfg_t", "iocfg_b",
+				    "iocfg_l", "iocfg_r", "eint";
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-ranges = <&pio 0 0 154>;
+			interrupt-controller;
+			#address-cells = <0>;
+			#interrupt-cells = <2>;
+			interrupts = <GIC_SPI 76 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
+		keypad: keypad@10002000 {
+			compatible = "mediatek,mt6572-keypad", "mediatek,mt6779-keypad";
+			reg = <0x10002000 0x1000>;
+			interrupts = <GIC_SPI 89 IRQ_TYPE_EDGE_FALLING>;
+			clocks = <&uart_clk>;
+			clock-names = "kpd";
+			status = "disabled";
+		};
 
 		watchdog: watchdog@10007000 {
 			compatible = "mediatek,mt6572-wdt", "mediatek,mt6589-wdt";
@@ -102,6 +184,71 @@
 			interrupts = <GIC_SPI 32 IRQ_TYPE_LEVEL_LOW>;
 			clocks = <&uart_clk>;
 			clock-names = "baud";
+			status = "disabled";
+		};
+
+		i2c0: i2c@11009000 {
+			compatible = "mediatek,mt6572-i2c";
+			reg = <0x11009000 0x70>,
+			      <0x11000180 0x80>,
+			      <0x11000200 0x80>;
+			interrupts = <GIC_SPI 28 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&topckgen CLK_TOP_I2C0>, <&topckgen CLK_TOP_APDMA>;
+			clock-names = "main", "dma";
+			clock-div = <12>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		i2c1: i2c@1100a000 {
+			compatible = "mediatek,mt6572-i2c";
+			reg = <0x1100a000 0x70>,
+			      <0x11000280 0x80>,
+			      <0x11000300 0x80>;
+			interrupts = <GIC_SPI 29 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&topckgen CLK_TOP_I2C1>, <&topckgen CLK_TOP_APDMA>;
+			clock-names = "main", "dma";
+			clock-div = <12>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		usb: usb@11100000 {
+			compatible = "mediatek,mt2701-musb", "mediatek,mtk-musb";
+			reg = <0x11100000 0x1000>;
+			interrupts = <GIC_SPI 20 IRQ_TYPE_LEVEL_LOW>;
+			interrupt-names = "mc";
+			phys = <&u2port0 PHY_TYPE_USB2>;
+			clocks = <&topckgen CLK_TOP_USB>, <&topckgen CLK_TOP_USB>,
+				 <&topckgen CLK_TOP_UNIV_48M_SEL>;
+			clock-names = "main", "mcu", "univpll";
+			status = "disabled";
+		};
+
+		u2phy: t-phy@11110000 {
+			compatible = "mediatek,mt2701-tphy", "mediatek,generic-tphy-v1";
+			reg = <0x11110000 0x700>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges;
+			status = "disabled";
+
+			u2port0: usb-phy@11110800 {
+				reg = <0x11110800 0x100>;
+				clocks = <&topckgen CLK_TOP_UNIV_48M_SEL>;
+				clock-names = "ref";
+				#phy-cells = <1>;
+			};
+		};
+
+		mmc0: mmc@11120000 {
+			compatible = "mediatek,mt6572-mmc";
+			reg = <0x11120000 0x1000>;
+			interrupts = <GIC_SPI 26 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&topckgen CLK_TOP_MSDC0>, <&topckgen CLK_TOP_MSDC0_SEL>;
+			clock-names = "source", "hclk";
 			status = "disabled";
 		};
 	};

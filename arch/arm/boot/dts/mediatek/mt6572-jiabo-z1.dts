@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+#include "mt6572.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/pinctrl/mt65xx.h>
+
+/ {
+	model = "Jiabo Z1";
+	compatible = "jiabo,z1", "mediatek,mt6572";
+
+	aliases {
+		i2c1 = &i2c1;
+		mmc0 = &mmc0;
+		serial0 = &uart0;
+	};
+
+	chosen {
+		stdout-path = "serial0:921600n8";
+
+		/* LK scans the top OVL layer from this RGB565 buffer. */
+		framebuffer {
+			compatible = "simple-framebuffer";
+			memory-region = <&lk_scanout>;
+			width = <240>;
+			height = <320>;
+			stride = <480>;
+			format = "r5g6b5";
+		};
+	};
+
+	/* LK selects MAINPLL (1599 MHz) divided by 12 for AXI. */
+	firmware_axi: clock-axi {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <133250000>;
+	};
+
+	/* Nominal PWM block clock used by the MT6572 vendor driver. */
+	pwm_clk: clock-pwm {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <66000000>;
+	};
+
+	lcd_backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&pwm 1 24000>;
+		brightness-levels = <0 255>;
+		num-interpolated-steps = <255>;
+		default-brightness-level = <0>;
+		default-state = "keep";
+	};
+
+	vemc: regulator-vemc {
+		compatible = "regulator-fixed";
+		regulator-name = "vemc";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x40000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/*
+		 * Keep both holes in the vendor kernel's memory map.
+		 * For an appended DTB, build with TEXT_OFFSET=0x00108000
+		 * to keep decompression clear of the low firmware window.
+		 */
+		firmware@80000000 {
+			reg = <0x80000000 0x00100000>;
+			no-map;
+		};
+
+		firmware@be000000 {
+			reg = <0xbe000000 0x00a00000>;
+			no-map;
+		};
+
+		ramoops@bec00000 {
+			compatible = "ramoops";
+			reg = <0xbec00000 0x00040000>;
+			record-size = <0x8000>;
+			console-size = <0x20000>;
+			pmsg-size = <0x8000>;
+			no-map;
+		};
+
+		framebuffer@bfd00000 {
+			reg = <0xbfd00000 0x00028000>;
+			no-map;
+		};
+
+		lk_scanout: framebuffer@bfd28000 {
+			reg = <0xbfd28000 0x002d8000>;
+			no-map;
+		};
+	};
+};
+
+&soc {
+	pwrap@1000f000 {
+		compatible = "mediatek,mt6572-pwrap";
+		reg = <0x1000f000 0x1000>;
+		reg-names = "pwrap";
+
+		charger {
+			compatible = "jiabo,z1-mt6323-charger";
+		};
+
+		pmic {
+			compatible = "mediatek,mt6323";
+			interrupt-parent = <&pio>;
+			interrupts = <16 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-controller;
+			#address-cells = <0>;
+			#interrupt-cells = <2>;
+
+			keys {
+				compatible = "mediatek,mt6323-keys";
+
+				power {
+					linux,keycodes = <KEY_POWER>;
+					wakeup-source;
+				};
+			};
+		};
+	};
+
+	lcdif_reset: reset-controller@14012010 {
+		compatible = "mediatek,mt6572-lcdif-reset";
+		reg = <0x14012010 0x4>;
+		#reset-cells = <1>;
+	};
+
+	dsi@1400c000 {
+		compatible = "mediatek,mt6572-dsi-lk";
+		reg = <0x1400c000 0x1000>, <0x14007000 0x1000>, <0x1400e000 0x1000>;
+		reg-names = "dsi", "ovl", "mutex";
+		memory-region = <&lk_scanout>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		panel@0 {
+			compatible = "jiabo,z1-st7785m";
+			reg = <0>;
+			resets = <&lcdif_reset 0>;
+			backlight = <&lcd_backlight>;
+		};
+	};
+
+	pwm: pwm@11008000 {
+		compatible = "mediatek,mt6572-pwm";
+		reg = <0x11008000 0x1000>;
+		#pwm-cells = <2>;
+		clocks = <&topckgen CLK_TOP_PWM>, <&topckgen CLK_TOP_PWM>,
+			 <&pwm_clk>, <&pwm_clk>, <&pwm_clk>, <&pwm_clk>, <&pwm_clk>;
+		clock-names = "top", "main", "pwm1", "pwm2", "pwm3", "pwm4", "pwm5";
+		pinctrl-names = "default";
+		pinctrl-0 = <&lcd_backlight_pins>;
+	};
+};
+
+&topckgen {
+	clocks = <&univpll>, <&uart_clk>, <&firmware_axi>;
+	clock-names = "univpll", "clk26m", "axi";
+	status = "okay";
+};
+
+&scpsys {
+	status = "okay";
+};
+
+&gpu {
+	status = "okay";
+};
+
+&keypad {
+	debounce-delay-ms = <32>;
+	keypad,num-rows = <5>;
+	keypad,num-columns = <3>;
+	/* Preserve the stock scan positions and Android key meanings. */
+	linux,keymap = <
+		MATRIX_KEY(0, 0, KEY_VOLUMEDOWN)
+		MATRIX_KEY(0, 1, KEY_PLAYPAUSE)
+		MATRIX_KEY(0, 2, KEY_PREVIOUSSONG)
+		MATRIX_KEY(1, 0, KEY_VOLUMEUP)
+		MATRIX_KEY(1, 1, KEY_NEXTSONG)
+		MATRIX_KEY(2, 0, KEY_RIGHT)
+		MATRIX_KEY(2, 1, KEY_ENTER)
+		MATRIX_KEY(2, 2, KEY_LEFT)
+		MATRIX_KEY(3, 1, KEY_UP)
+		MATRIX_KEY(4, 0, KEY_VOLUMEUP)
+		MATRIX_KEY(4, 1, KEY_DOWN)
+		MATRIX_KEY(4, 2, KEY_VOLUMEDOWN)
+	>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&keypad_pins>;
+	status = "okay";
+};
+
+&pio {
+	status = "okay";
+
+	lcd_backlight_pins: lcd-backlight-pins {
+		pins {
+			pinmux = <(MTK_PIN_NO(134) | 4)>;
+		};
+	};
+
+	i2c1_pins: i2c1-pins {
+		pins {
+			pinmux = <(MTK_PIN_NO(113) | 1)>,
+				 <(MTK_PIN_NO(114) | 1)>;
+		};
+	};
+
+	keypad_pins: keypad-pins {
+		pins {
+			pinmux = <(MTK_PIN_NO(107) | 1)>,
+				 <(MTK_PIN_NO(108) | 1)>,
+				 <(MTK_PIN_NO(109) | 1)>,
+				 <(MTK_PIN_NO(110) | 1)>,
+				 <(MTK_PIN_NO(111) | 1)>,
+				 <(MTK_PIN_NO(112) | 1)>,
+				 <(MTK_PIN_NO(142) | 5)>,
+				 <(MTK_PIN_NO(143) | 5)>;
+		};
+	};
+};
+
+&i2c1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c1_pins>;
+	clock-frequency = <100000>;
+	status = "okay";
+
+	touchscreen@15 {
+		compatible = "hynitron,cst836u";
+		reg = <0x15>;
+		interrupt-parent = <&pio>;
+		interrupts = <2 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&pio 145 GPIO_ACTIVE_LOW>;
+		touchscreen-size-x = <240>;
+		touchscreen-size-y = <320>;
+	};
+};
+
+&mmc0 {
+	assigned-clocks = <&topckgen CLK_TOP_MSDC0_SEL>;
+	assigned-clock-parents = <&uart_clk>;
+	vmmc-supply = <&vemc>;
+	bus-width = <8>;
+	max-frequency = <26000000>;
+	mediatek,firmware-pins;
+	non-removable;
+	no-sd;
+	no-sdio;
+	no-1-8-v;
+	status = "okay";
+
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	card@0 {
+		compatible = "mmc-card";
+		reg = <0>;
+
+		/*
+		 * LK's MBR starts at 0x007e0000. Use physical offsets and
+		 * keep its partition numbering for the stock layout.
+		 */
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@860000 {
+				label = "ebr1";
+				reg = <0x00860000 0x00080000>;
+				read-only;
+			};
+
+			partition@10e0000 {
+				label = "protect1";
+				reg = <0x010e0000 0x00a00000>;
+				read-only;
+			};
+
+			partition@1ae0000 {
+				label = "protect2";
+				reg = <0x01ae0000 0x00a00000>;
+				read-only;
+			};
+
+			partition@3f20000 {
+				label = "system";
+				reg = <0x03f20000 0x38400000>;
+			};
+
+			partition@3c320000 {
+				label = "cache";
+				reg = <0x3c320000 0x0e200000>;
+			};
+
+			partition@4a520000 {
+				label = "userdata";
+				reg = <0x4a520000 0x9d5e0000>;
+			};
+		};
+	};
+};
+
+&u2phy {
+	status = "okay";
+};
+
+&uart0 {
+	/* Use the 8250 driver's single-clock path with LK's bus clock. */
+	/delete-property/ clock-names;
+	status = "okay";
+};
+
+&usb {
+	dr_mode = "peripheral";
+	status = "okay";
+};

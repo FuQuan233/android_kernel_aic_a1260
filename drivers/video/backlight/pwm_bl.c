@@ -24,6 +24,7 @@ struct pwm_bl_data {
 	unsigned int		lth_brightness;
 	unsigned int		*levels;
 	bool			enabled;
+	bool			keep_boot_brightness;
 	struct regulator	*power_supply;
 	struct gpio_desc	*enable_gpio;
 	unsigned int		scale;
@@ -97,8 +98,13 @@ static int pwm_backlight_update_status(struct backlight_device *bl)
 	if (pb->notify)
 		brightness = pb->notify(pb->dev, brightness);
 
-	if (brightness > 0) {
+	/* A preserved PWM may still use the firmware's period and polarity. */
+	if (pb->keep_boot_brightness)
+		pwm_init_state(pb->pwm, &state);
+	else
 		pwm_get_state(pb->pwm, &state);
+
+	if (brightness > 0) {
 		state.duty_cycle = compute_duty_cycle(pb, brightness, &state);
 		state.enabled = true;
 		pwm_apply_might_sleep(pb->pwm, &state);
@@ -107,7 +113,6 @@ static int pwm_backlight_update_status(struct backlight_device *bl)
 	} else {
 		pwm_backlight_power_off(pb);
 
-		pwm_get_state(pb->pwm, &state);
 		state.duty_cycle = 0;
 		/*
 		 * We cannot assume a disabled PWM to drive its output to the
@@ -437,6 +442,35 @@ static int pwm_backlight_initial_power_state(const struct pwm_bl_data *pb)
 	return active ? BACKLIGHT_POWER_ON : BACKLIGHT_POWER_OFF;
 }
 
+static unsigned int pwm_backlight_boot_brightness(struct pwm_bl_data *pb,
+						  unsigned int max_brightness)
+{
+	struct pwm_state state;
+	unsigned int brightness = 0, best_delta = UINT_MAX;
+	unsigned int level, i;
+
+	pwm_get_state(pb->pwm, &state);
+	if (!state.enabled || !state.period)
+		return 0;
+
+	level = mul_u64_u64_div_u64(min(state.duty_cycle, state.period),
+				    pb->scale, state.period);
+	if (!pb->levels)
+		return level;
+
+	for (i = 0; i <= max_brightness; i++) {
+		unsigned int value = pb->levels[i];
+		unsigned int delta = max(value, level) - min(value, level);
+
+		if (delta < best_delta) {
+			best_delta = delta;
+			brightness = i;
+		}
+	}
+
+	return brightness;
+}
+
 static int pwm_backlight_probe(struct platform_device *pdev)
 {
 	struct platform_pwm_backlight_data *data = dev_get_platdata(&pdev->dev);
@@ -474,6 +508,8 @@ static int pwm_backlight_probe(struct platform_device *pdev)
 	pb->exit = data->exit;
 	pb->dev = &pdev->dev;
 	pb->enabled = false;
+	pb->keep_boot_brightness = of_property_match_string(pdev->dev.of_node,
+							    "default-state", "keep") == 0;
 	pb->post_pwm_on_delay = data->post_pwm_on_delay;
 	pb->pwm_off_delay = data->pwm_off_delay;
 
@@ -497,6 +533,12 @@ static int pwm_backlight_probe(struct platform_device *pdev)
 		}
 	}
 
+	if (pb->keep_boot_brightness && (pb->power_supply || pb->enable_gpio)) {
+		ret = dev_err_probe(&pdev->dev, -EINVAL,
+				    "default-state keep requires PWM-only control\n");
+		goto err_alloc;
+	}
+
 	pb->pwm = devm_pwm_get(&pdev->dev, NULL);
 	if (IS_ERR(pb->pwm)) {
 		ret = dev_err_probe(&pdev->dev, PTR_ERR(pb->pwm),
@@ -518,11 +560,12 @@ static int pwm_backlight_probe(struct platform_device *pdev)
 	if (!state.period && (data->pwm_period_ns > 0))
 		state.period = data->pwm_period_ns;
 
-	ret = pwm_apply_might_sleep(pb->pwm, &state);
-	if (ret) {
-		dev_err_probe(&pdev->dev, ret,
-			      "failed to apply initial PWM state");
-		goto err_alloc;
+	if (!pb->keep_boot_brightness) {
+		ret = pwm_apply_might_sleep(pb->pwm, &state);
+		if (ret) {
+			dev_err_probe(&pdev->dev, ret, "failed to apply initial PWM state");
+			goto err_alloc;
+		}
 	}
 
 	memset(&props, 0, sizeof(struct backlight_properties));
@@ -551,9 +594,6 @@ static int pwm_backlight_probe(struct platform_device *pdev)
 		 * specified. For the non-DT case, max_brightness is usually
 		 * set to some value.
 		 */
-
-		/* Get the PWM period (in nanoseconds) */
-		pwm_get_state(pb->pwm, &state);
 
 		ret = pwm_backlight_brightness_default(&pdev->dev, data,
 						       state.period);
@@ -584,6 +624,11 @@ static int pwm_backlight_probe(struct platform_device *pdev)
 
 	props.type = BACKLIGHT_RAW;
 	props.max_brightness = data->max_brightness;
+	if (pb->keep_boot_brightness) {
+		props.brightness = pwm_backlight_boot_brightness(pb, props.max_brightness);
+		props.power = BACKLIGHT_POWER_ON;
+	}
+
 	bl = backlight_device_register(dev_name(&pdev->dev), &pdev->dev, pb,
 				       &pwm_backlight_ops, &props);
 	if (IS_ERR(bl)) {
@@ -599,9 +644,11 @@ static int pwm_backlight_probe(struct platform_device *pdev)
 		data->dft_brightness = data->max_brightness;
 	}
 
-	bl->props.brightness = data->dft_brightness;
-	bl->props.power = pwm_backlight_initial_power_state(pb);
-	backlight_update_status(bl);
+	if (!pb->keep_boot_brightness) {
+		bl->props.brightness = data->dft_brightness;
+		bl->props.power = pwm_backlight_initial_power_state(pb);
+		backlight_update_status(bl);
+	}
 
 	platform_set_drvdata(pdev, bl);
 	return 0;

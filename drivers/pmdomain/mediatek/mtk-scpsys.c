@@ -19,6 +19,7 @@
 
 #include <dt-bindings/power/mt2701-power.h>
 #include <dt-bindings/power/mt2712-power.h>
+#include <dt-bindings/power/mt6572-power.h>
 #include <dt-bindings/power/mt6580-power.h>
 #include <dt-bindings/power/mt6797-power.h>
 #include <dt-bindings/power/mt7622-power.h>
@@ -485,8 +486,9 @@ static struct scp *init_scp(struct platform_device *pdev,
 	if (IS_ERR(scp->base))
 		return ERR_CAST(scp->base);
 
-	/* MT6580 SPM requires the project key before power-control writes. */
-	if (of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6580-scpsys"))
+	/* MT6572 and MT6580 SPM require the project key for power-control writes. */
+	if (of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6572-scpsys") ||
+	    of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6580-scpsys"))
 		writel(0x0b160001, scp->base);
 
 	scp->domains = devm_kcalloc(&pdev->dev,
@@ -1128,6 +1130,26 @@ static const struct scp_domain_data scp_domain_data_mt6580[] = {
 	},
 };
 
+static const struct scp_domain_data scp_domain_data_mt6572[] = {
+	[MT6572_POWER_DOMAIN_MFG] = {
+		.name = "mfg",
+		.sta_mask = PWR_STATUS_MFG,
+		.ctl_offs = SPM_MFG_PWR_CON,
+		.sram_pdn_bits = BIT(8),
+		.sram_pdn_ack_bits = BIT(12),
+		.clk_id = { CLK_MFG },
+	},
+};
+
+static const struct scp_soc_data mt6572_data = {
+	.domains = scp_domain_data_mt6572,
+	.num_domains = ARRAY_SIZE(scp_domain_data_mt6572),
+	.regs = {
+		.pwr_sta_offs = SPM_PWR_STATUS,
+		.pwr_sta2nd_offs = SPM_PWR_STATUS_2ND,
+	},
+};
+
 static const struct scp_soc_data mt6580_data = {
 	.domains = scp_domain_data_mt6580,
 	.num_domains = ARRAY_SIZE(scp_domain_data_mt6580),
@@ -1210,6 +1232,9 @@ static const struct scp_soc_data mt8173_data = {
 
 static const struct of_device_id of_scpsys_match_tbl[] = {
 	{
+		.compatible = "mediatek,mt6572-scpsys",
+		.data = &mt6572_data,
+	}, {
 		.compatible = "mediatek,mt6580-scpsys",
 		.data = &mt6580_data,
 	}, {

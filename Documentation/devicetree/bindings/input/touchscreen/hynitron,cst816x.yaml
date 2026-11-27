@@ -4,19 +4,29 @@
 $id: http://devicetree.org/schemas/input/touchscreen/hynitron,cst816x.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Hynitron CST816x Series Capacitive Touch controller
+title: Hynitron CST816x and CST836U capacitive touch controllers
 
 maintainers:
   - Oleh Kuzhylnyi <kuzhylol@gmail.com>
 
 description: |
-  Bindings for CST816x high performance self-capacitance touch chip series
-  with single point gesture and real two-point operation.
+  CST816x and CST836U I2C capacitive touch controllers.
+
+allOf:
+  - $ref: touchscreen.yaml#
+  - if:
+      properties:
+        compatible:
+          const: hynitron,cst836u
+    then:
+      properties:
+        linux,keycodes: false
 
 properties:
   compatible:
     enum:
       - hynitron,cst816s
+      - hynitron,cst836u
 
   reg:
     maxItems: 1
@@ -41,7 +51,7 @@ required:
   - reg
   - interrupts
 
-additionalProperties: false
+unevaluatedProperties: false
 
 examples:
   - |

@@ -1,0 +1,16 @@
+/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
+#ifndef _DT_BINDINGS_CLOCK_MEDIATEK_MT6572_H
+#define _DT_BINDINGS_CLOCK_MEDIATEK_MT6572_H
+
+/* IDs follow the MT6572 community clock driver. */
+#define CLK_TOP_UNIV_48M_SEL	1
+#define CLK_TOP_MSDC0_SEL	29
+#define CLK_TOP_MFG_MM		43
+#define CLK_TOP_APDMA		58
+#define CLK_TOP_I2C0		59
+#define CLK_TOP_I2C1		60
+#define CLK_TOP_PWM		64
+#define CLK_TOP_USB		68
+#define CLK_TOP_MSDC0		71
+
+#endif

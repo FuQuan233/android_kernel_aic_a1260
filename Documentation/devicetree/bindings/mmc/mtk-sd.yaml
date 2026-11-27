@@ -16,6 +16,7 @@ properties:
       - enum:
           - mediatek,mt2701-mmc
           - mediatek,mt2712-mmc
+          - mediatek,mt6572-mmc
           - mediatek,mt6580-mmc
           - mediatek,mt6779-mmc
           - mediatek,mt6795-mmc
@@ -180,7 +181,7 @@ properties:
   mediatek,firmware-pins:
     $ref: /schemas/types.yaml#/definitions/flag
     description:
-      Retain bootloader pad mux and supply voltage on MT6580 while pinctrl
+      Retain bootloader pad mux and supply voltage on MT6572 and MT6580 while pinctrl
       support is pending. Only non-removable legacy eMMC up to 26 MHz is
       supported. No signal voltage switching or high speed modes are allowed.
 
@@ -205,7 +206,9 @@ allOf:
     then:
       properties:
         compatible:
-          const: mediatek,mt6580-mmc
+          enum:
+            - mediatek,mt6572-mmc
+            - mediatek,mt6580-mmc
         non-removable: true
         max-frequency:
           maximum: 26000000
@@ -231,6 +234,7 @@ allOf:
         compatible:
           enum:
             - mediatek,mt2701-mmc
+            - mediatek,mt6572-mmc
             - mediatek,mt6580-mmc
             - mediatek,mt6779-mmc
             - mediatek,mt6795-mmc
