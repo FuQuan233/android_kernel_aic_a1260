@@ -163,8 +163,21 @@ static const struct resource mt6350_usb_resources[] = {
 	DEFINE_RES_IRQ_NAMED(MT6350_IRQ_CHRDET, "charger-detect"),
 };
 
+static const struct resource mt6350_accdet_resources[] = {
+	DEFINE_RES_IRQ(18),
+};
+
 static const struct mfd_cell mt6350_devs[] = {
 	{
+		.name = "mt6350-accdet",
+		.of_compatible = "mediatek,mt6350-accdet",
+		.resources = mt6350_accdet_resources,
+		.num_resources = ARRAY_SIZE(mt6350_accdet_resources),
+	},
+	{
+		.name = "mt6350-codec",
+		.of_compatible = "mediatek,mt6350-codec",
+	}, {
 		.name = "mt6350-keys",
 		.of_compatible = "mediatek,mt6350-keys",
 		.resources = mt6350_keys_resources,

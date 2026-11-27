@@ -57,6 +57,7 @@ struct mt6580_axi_context {
  * ownership is retained on failure too. DDR PLL/timings and DRAMC are preserved.
  */
 /* Read-only, single CPU with IRQs disabled, holding the bound PLL supplier. */
+int mt6580_audio_idle_check(struct device *top);
 int mt6580_mcusys_idle_check(struct device *pll);
 int mt6580_mcusys_idle_pause(struct device *pll, struct mt6580_mcusys_context *ctx);
 int mt6580_mcusys_idle_restore(struct device *pll, struct mt6580_mcusys_context *ctx);

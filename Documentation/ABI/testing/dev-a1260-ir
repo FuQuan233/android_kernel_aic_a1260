@@ -1,0 +1,45 @@
+What:           /dev/remote_ctrl_dev
+Date:           October 2026
+Contact:        AIC A1260 bring-up maintainers
+Description:
+                Exclusive byte transport to the A1260 external I2C IR controller
+                at 7-bit address 0x50. No pulse encoding or unit conversion is
+                performed by the kernel. Reads/writes are bounded to 2048 bytes;
+                oversize requests fail rather than silently truncating. I2C errors
+                and short transfers are reported, never treated as successful TX.
+
+                Ordinary write first drives GPIO65 low for 10ms then high for
+                10ms, matching the original driver's handshake. Raw ARM32 ioctl
+                0x40047207 sends without this handshake. Its fixed layout is
+                u16 byte_length, u16 padding, u32 user_address. 0x40047208 uses
+                the same layout, sends its first two bytes and then receives
+                byte_length bytes. Old kernel DMA/ext_flag values are not UAPI.
+
+                Compatible control commands:
+                0x1000: get cached GPIO mode (0=input, 1=output).
+                0x1001: arg 0 selects input, arg 1 selects output high.
+                0x1002: return actual GPIO65 logical level.
+                0x1003: arg 0/1 selects GPIO65 output low/high.
+                0x1004: arg 0/1 selects reset asserted/released.
+                0x80047212: copy actual GPIO65 level to a u32 user pointer.
+                0x40047213/14/15: GPIO65 input/output-high/output-low.
+                0x40047216: perform normal-write handshake without data.
+                0x40047210: original no-op close command.
+                0x40047206: original USERIR reset-time mode selection.
+                Unimplemented commands, including firmware-loader entry and
+                factory fixed-pattern transmission, return ENOTTY.
+
+                Device unbind prevents new opens, isolates existing descriptors
+                with ENODEV and turns off the external controller. An open file
+                retains its software state until release. GPIO/I2C operations
+                serialize, including complete control/reset sequences.
+
+What:           /sys/bus/i2c/devices/0-0050/state
+Date:           October 2026
+Contact:        AIC A1260 bring-up maintainers
+Description:
+                Cached mode, level, tx/rx bytes, errors and last_error. Reading
+                does not issue I2C requests or toggle GPIOs. tx counts bytes
+                acknowledged by I2C, not proven optical output. rx counts bytes
+                received from the controller before copying to userspace.
+                GPIO level is cached, not a live electrical measurement.

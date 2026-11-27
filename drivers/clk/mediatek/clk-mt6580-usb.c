@@ -223,6 +223,19 @@ int mt6580_mcusys_idle_restore(struct device *pll, struct mt6580_mcusys_context 
 }
 EXPORT_SYMBOL_GPL(mt6580_mcusys_idle_restore);
 
+/* AFE DMA requires MAINPLL and EMI even when display/GPU are idle. */
+int mt6580_audio_idle_check(struct device *top)
+{
+	struct mt6580_clk_provider *p;
+
+	if (!top || top != READ_ONCE(mt6580_top_device) ||
+	    top->driver != &mt6580_usb_clk_driver.driver)
+		return -ENODEV;
+	p = dev_get_drvdata(top);
+	return readl(p->base + 0x24) & BIT(25) ? 0 : -EBUSY;
+}
+EXPORT_SYMBOL_GPL(mt6580_audio_idle_check);
+
 int mt6580_mcusys_idle_check(struct device *pll)
 {
 	struct mt6580_clk_provider *p;
@@ -1378,8 +1391,8 @@ static int mt6580_register_top_sources(struct device *dev, void __iomem *base,
 					  mt6580_nfi_parent(sel1 & 0x7f));
 	if (ret)
 		return ret;
-	ret = mt6580_hold_firmware_parent(dev, base + 0x24, 25, "mt6580_fw_audio",
-					  mt6580_audio_parent((sel0 >> 27) & 7));
+	ret = mt6580_register_parent_alias(dev, "mt6580_audio_src",
+					  mt6580_audio_parent((sel0 >> 27) & 7), 0);
 	if (ret)
 		return ret;
 	ret = mt6580_hold_firmware_parent(dev, base + 0x20, 5, "mt6580_fw_scam",
@@ -1456,7 +1469,7 @@ static int mt6580_usb_clk_probe(struct platform_device *pdev)
 	if (of_device_is_compatible(dev->of_node, "mediatek,mt6580-mfgcfg"))
 		return mtk_clk_simple_probe(pdev);
 	if (top)
-		count = 22;
+		count = 23;
 
 	base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(base))
@@ -1534,6 +1547,10 @@ static int mt6580_usb_clk_probe(struct platform_device *pdev)
 		 */
 		data->hws[CLK_MT6580_TOP_BTIF] = devm_clk_hw_register_gate(dev,
 			"mt6580_btif_bus", NULL, CLK_IGNORE_UNUSED, base + 0x24, 12,
+			CLK_GATE_SET_TO_DISABLE, &mt6580_usb_clk_lock);
+
+		data->hws[CLK_MT6580_TOP_AUDIO] = devm_clk_hw_register_gate(dev,
+			"mt6580_audio", "mt6580_audio_src", 0, base + 0x24, 25,
 			CLK_GATE_SET_TO_DISABLE, &mt6580_usb_clk_lock);
 
 		/* AXI is divided by ten in the I2C controller. */
@@ -1923,6 +1940,9 @@ int mt6580_axi_sleep_prepare(struct device *top, struct device *pll,
 	if (!mt6580_axi_atomic_context())
 		return mt6580_axi_error(ctx, -EINVAL);
 	ret = mt6580_axi_get_providers(top, pll, &top_data, &pll_data);
+	if (ret)
+		return mt6580_axi_error(ctx, ret);
+	ret = mt6580_audio_idle_check(top);
 	if (ret)
 		return mt6580_axi_error(ctx, ret);
 	ctx->mux_before = readl(top_data->base);

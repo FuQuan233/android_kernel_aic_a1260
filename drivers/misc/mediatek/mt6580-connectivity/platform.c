@@ -531,9 +531,10 @@ static void consys_remove(struct platform_device *pdev)
 	wakeup_source_unregister(c->work_lock);
 	con = NULL;
 }
-/* Keep the running connectivity domain and BTIF state intact. Parent SPM
- * refuses DDR/infra/PLL removal while CONN is powered; BGF is the real WMT
- * firmware wake interrupt. Full WLAN firmware ownership is qualified later. */
+/* Keep the running connectivity domain and BTIF state intact. BGF is the
+ * real WMT firmware wake interrupt. SPM may sleep the AP while CONN remains
+ * on only with the hardware CONN clock/DDR request inputs left unmasked.
+ */
 static int consys_suspend(struct device *dev)
 {
  struct native_consys *c = dev_get_drvdata(dev);

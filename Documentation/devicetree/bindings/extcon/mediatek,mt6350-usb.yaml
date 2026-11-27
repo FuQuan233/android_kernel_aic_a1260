@@ -21,6 +21,14 @@ properties:
 
   wakeup-source: true
 
+  mediatek,keep-awake-while-powered:
+    type: boolean
+    description:
+      Prevent system suspend while physical VBUS is present, including
+      while the battery is full or the USB gadget is being reconfigured.
+      Does not prevent normal display blanking. Used on boards requiring
+      the CPU to remain available for their externally powered USB link.
+
 required:
   - compatible
 

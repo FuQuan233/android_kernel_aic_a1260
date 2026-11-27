@@ -252,3 +252,149 @@ installed RF payload hashes were unchanged. Raw host ADB output and the
 USB iSerial reported the original 16-character printable serial. The old
 reported invisible character was not independently reproduced before the
 fix; no USB packet-boundary root cause is claimed.
+
+Android suspend-policy ARP filter (#217)
+---------------------------------------
+
+Android's AIDL supplicant sends SETSUSPENDMODE when screen/DHCP/high-performance
+constraints change. The board driver-command library previously rejected it.
+The new board-only nl80211 vendor command uses OUI 0x000ce7, subcommand
+0x1260 and nested attribute 1 (u8, 0 or 1). It requires a running netdev and
+does not expose the unused legacy vendor/testmode implementations.
+
+The command updates the requested policy and submits the native eight-byte
+CMD_SET_NETWORK_ADDRESS_LIST for one IPv4 address. It does not reuse the
+unsafe NDIS structure walker. Missing/multiple addresses restore ordinary
+reception; DHCP and IPv6 remain enabled. Resume retains this policy, while
+suspend refreshes the RCU-protected address snapshot. Unchanged state avoids
+another firmware command. Disabling the Android policy clears the list.
+No firmware-owned state or command success is fabricated: OID completion is
+submission evidence, and actual filtering requires packet qualification.
+
+Cached pm_state includes policy/address/update/error fields and RX data,
+event and warning counters. In online qualification, a 15s unfiltered window
+received 25 packets, chiefly unrelated ARP; the filtered 15s window received
+one IPv6 packet. Neighbour-cache flush followed by gateway 3/3, DNS and
+HTTPS204 passed; Android screen transitions cleared/reapplied the filter.
+Radio restart reconnected the saved network. An immediate post-DHCP probe
+lost one packet; the settled repeat passed 3/3 and HTTPS204. A subsequent
+12s quiet snapshot had unchanged data/event/warning counters. No warning
+messages were suppressed and the 100ms HIF wake timeout was retained.
+Physical unplugged standby passed. BatteryStats recorded 141.036s on battery
+with 11.678s uptime, and 130.567s screen-off with 1.209s uptime: 99.07% of
+the screen-off interval was suspended. Both differences equal the kernel's
+independent 129.358s total, with two successes/zero failures. One HIF wake
+ended a roughly 67ms interval; the next interval lasted 129.291s until PMIC
+cable insertion. The network remained associated and VALIDATED afterward,
+with filtering active and no error.
+
+The polling recorder timed out before actual unplug, so offline RX-counter
+deltas are unavailable. These durations come from the complete BatteryStats
+history and kernel counters, not reconstructed recorder snapshots. Product
+boot/kernel/vendor images are updated to #217. CONN retained standby and
+overnight energy use are not qualified by this short run; see
+out/a1260-wifi-suspend-20261029/result217.json for evidence and limits.
+
+Observed overnight association on kernel #222 (2026-11-02)
+--------------------------------------------------------
+
+A read-only collection after an existing battery-powered standby interval
+recorded 16h15m34.151s on battery, with 7m46.330s uptime. Screen-off time
+was 16h13m51.102s, including 6m3.282s uptime: 99.3783 percent of that
+screen-off interval was system-suspended. Wi-Fi was associated for
+15h46m53.663s and disconnected for about 28 minutes. Reported SOC fell
+from 94 to 87 percent before USB insertion (88 before the final screen
+wake), approximately 0.43 percentage points/hour including short screen use.
+
+The kernel recorded 176 successful suspend entries and 37 failed attempts,
+with no resume failures. All 176 deep requests fell back to retained-run:
+fallback_r0=4, with CONN the only active domain in the guarded power-status
+mask. CPU0 cold-resume and MAINPLL power-down counters stayed zero.
+Wi-Fi recorded 63 armed IRQ wakes; cached firmware-owned and sleepy state
+were true and ARP filtering remained active with no filter error. These
+are cumulative observations for this boot, not differential radio-energy
+measurements. An otherwise high system-suspend residency therefore does
+not establish full connected deep sleep.
+
+The gauge still accounts for sleep with the factory's fixed 4mA estimate,
+not a measured current. Charge-counter telemetry is absent. PowerProfile
+correctly reports 1850mAh, while the persisted BatteryStats estimated
+capacity remains 2mAh; its computed mAh totals must not be used as measured
+drain. History also contains a +599.513s wall-clock adjustment, so elapsed
+real/uptime counters, rather than wall-clock subtraction, provide the
+duration above. No statistics were reset, no new wake lock or alarm was
+created, and temporary root ADB was returned to ordinary shell. The device
+was still running #222, not the newly full-built system images. Captures
+and analysis are in out/a1260-wifi-standby-20261102-170523/result.json.
+
+Connected system deep sleep on kernel #223 (2026-11-02)
+------------------------------------------------------
+
+The MT6580 BSP suspend_ctrl uses conn_mask=0. Its power-control routine
+therefore sets AP_STANDBY[23], allowing CONN's clock and APSRC requests
+to participate in PCM arbitration throughout suspend. Keeping the CONN
+domain powered does not by itself require keeping the AP powered. The
+ported system-suspend admission now checks agreement of both CONN power
+status bits, the unmasked hardware request input, and inactive R13 CONN
+SRCLKENA/AP_SRC requests. All other domain/request/supplier guards remain.
+PCM also unmasks the BSP CONN_WDT and CONN2AP wake sources (bits 6/10).
+The request input and wake mask are checked again before handing off power.
+No software firmware-ownership override or CONN power-down is performed.
+Runtime CPU-idle admission is unchanged.
+
+Three explicit, battery-powered RTC suspend cycles completed with
+cpu0_mode=2, fallback=0 and no errors. The physical-counter stopped times
+were 5.911503, 5.187791 and 5.130292 seconds. Each cycle recorded a CPU0
+cold resume and a verified MAINPLL down/up transaction; DDR/infra state
+and clock context were restored. Wi-Fi retained its association and IP;
+the subsequent gateway ping returned all four packets. CONN stayed on
+with one firmware power-on and no power-off/reset or MPU violation.
+
+After the test released its temporary lock, Android performed six more
+automatic system suspends before USB was reinserted. The combined result
+was nine successful suspends, zero failures, seven connected deep entries,
+seven CPU0 cold resumes and seven MAINPLL down/up transactions. Two
+requests used the guarded retained fallback; their individual blocker
+snapshots were not captured. The final automatic deep interval stopped
+the physical counter for 71.927941 seconds. WLAN suspend/resume counts
+matched at nine, including one armed HIF interrupt wake; taint remained
+zero and no Oops, PCM assertion or resume failure was observed.
+
+These checks establish connected deep entry and recovery, not measured
+battery current or overnight energy savings. The fixed-4mA sleep gauge
+limitation still applies. Test locks and the RTC alarm were cleared;
+ordinary shell ADB was restored. Results and captures are stored in
+out/a1260-wifi-conn-deep-20261102/result.json. The normal product boot
+image contains the same kernel with the existing full-build ramdisk;
+the on-device test retained the previously deployed ramdisk.
+
+
+Overnight follow-up on kernel #223 (2026-11-03)
+---------------------------------------------
+
+The charge-cycle window beginning 2026-11-02 22:06:51 local time recorded
+11h38m12.905s on battery, with 4m1.744s uptime. Screen-off suspend residency
+was 99.4329 percent. Estimated SOC fell 100 to 92 percent (0.6875 percentage
+points/hour), compared with the previous run's 0.4305. These are not a
+controlled energy comparison: the initial SOC differs, the factory OAM
+gauge still uses fixed-4mA sleep integration, and there is no hardware
+charge counter. The first 3h43m25s accounted for six percentage points;
+the remaining 7h54m48s accounted for two (approximately 0.2527 points/hour).
+Do not label the percentage change as measured deep-sleep savings or loss.
+
+Cumulative counters since the #223 boot, including earlier qualification
+and charging periods, reached 163 successful suspends, 34 failed entry
+attempts, zero resume failures, 153 connected deep entries/CPU0 cold resumes
+and 153 MAINPLL down/up transactions. WLAN suspend/resume counts matched
+at 168; taint stayed zero. The long run therefore confirms repeated
+connected deep operation, rather than only retained suspend.
+
+Association lasted 10h49m19s in this charge-cycle window. At approximately
+08:56:11, firmware reported EVENT_ID_BSS_BEACON_TIMEOUT. The remaining
+48m54s on battery were disconnected/scanning. Reassociation occurred at
+09:45:09 after a manual power-key wake at 09:45:00 and USB insertion at
+09:45:05. The owner confirmed that the device had been moved out of Wi-Fi
+coverage. This is expected association loss, not evidence of a reconnect
+defect, and no investigation is pending for this event. Captures and analysis are in
+out/a1260-wifi-standby-20261103/result.json. No stats were reset and no new
+wake lock, alarm or persistent power setting was installed.

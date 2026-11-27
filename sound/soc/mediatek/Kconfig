@@ -322,4 +322,14 @@ config SND_SOC_MT8365_MT6357
 	  Select Y if you have such device.
 	  If unsure select "N".
 
+config SND_SOC_MT6580
+	tristate "MediaTek MT6580 internal ADDA audio"
+	depends on ARCH_MEDIATEK && COMMON_CLK
+	select SND_SOC_MEDIATEK
+
+config SND_SOC_MT6580_A1260
+	tristate "AIC A1260 audio with MT6350 codec"
+	depends on SND_SOC_MT6580 && MFD_MT6397
+	select SND_SOC_MT6350
+
 endmenu

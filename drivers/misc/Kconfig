@@ -680,6 +680,14 @@ config MT6580_VCODEC
 	  domain. This is a privileged debug interface, not an MT8173 V4L2
 	  decoder or a replacement for the Android media framework.
 
+config AIC_A1260_IR
+	tristate "AIC A1260 external IR controller"
+	depends on I2C && GPIOLIB && OF
+	help
+	  Byte transport for the A1260 external I2C infrared controller,
+	  including the original bounded ARM32 remote_ctrl_dev interface.
+	  Pulse encoding and Android ConsumerIr integration live in userspace.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"

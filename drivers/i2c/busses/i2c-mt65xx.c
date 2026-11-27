@@ -423,8 +423,21 @@ static const struct mtk_i2c_compatible mt6589_compat = {
 	.max_dma_support = 32,
 };
 
+/* MT6580 has separate 16-bit transfer/auxiliary length registers. The
+ * original DMA driver accepts 65532-byte single transactions. Keep existing
+ * combined-transfer restrictions until separately qualified.
+ */
+static const struct i2c_adapter_quirks mt6580_i2c_quirks = {
+	.flags = I2C_AQ_COMB_WRITE_THEN_READ,
+	.max_num_msgs = 1,
+	.max_write_len = 65532,
+	.max_read_len = 65532,
+	.max_comb_1st_msg_len = 255,
+	.max_comb_2nd_msg_len = 31,
+};
+
 static const struct mtk_i2c_compatible mt6580_compat = {
-	.quirks = &mt6577_i2c_quirks,
+	.quirks = &mt6580_i2c_quirks,
 	.regs = mt_i2c_regs_v1,
 	.dcm = 1,
 	.manual_wr_rd = 1,

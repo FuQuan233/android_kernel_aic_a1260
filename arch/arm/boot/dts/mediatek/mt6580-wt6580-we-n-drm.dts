@@ -283,3 +283,51 @@
 		};
 	};
 };
+
+/ {
+	audio_buffer: audio-clock-buffer {
+		compatible = "mediatek,mt6580-audio-clock-buffer";
+		mediatek,spm = <&scpsys>;
+		clocks = <&uart_clk>;
+		#clock-cells = <0>;
+	};
+
+	afe: audio-controller@11140000 {
+		compatible = "mediatek,mt6580-afe";
+		reg = <0 0x11140000 0 0x10000>;
+		interrupts = <GIC_SPI 80 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&topckgen CLK_MT6580_TOP_AUDIO>;
+		clock-names = "audio";
+		pinctrl-names = "default";
+		pinctrl-0 = <&audio_pins>;
+		#sound-dai-cells = <0>;
+	};
+
+	sound {
+		compatible = "aic,a1260-audio";
+		mediatek,platform = <&afe>;
+		mediatek,audio-codec = <&mt6350_codec>;
+	};
+};
+
+&pio {
+	audio_pins: audio-pins {
+		pins {
+			pinmux = <(MTK_PIN_NO(26) | 1)>, <(MTK_PIN_NO(27) | 1)>,
+				 <(MTK_PIN_NO(28) | 1)>;
+			input-enable;
+			bias-disable;
+		};
+	};
+};
+
+&mt6350_codec {
+	status = "okay";
+	clocks = <&audio_buffer>;
+	clock-names = "audio-buffer";
+};
+
+&pmic_battery {
+	clocks = <&audio_buffer>;
+	clock-names = "auxadc";
+};

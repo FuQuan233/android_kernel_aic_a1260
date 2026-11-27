@@ -1,9 +1,22 @@
 MT6580 private ARM32 decoder buffer preparation
 ===============================================
 
-This is a privileged bring-up tool, not an Android media HAL. Do not install
-its interposer or legacy dependencies in /system or /vendor. The stock
-libraries must come from the user's own firmware; none are redistributed.
+The standalone programs are privileged bring-up tools, not Android media
+HALs. The A1260 Codec2 service uses separate C workers and the bridge under
+the private /vendor/lib/mt6580-codec directory; never install these old
+platform dependencies as general /system/lib or /vendor/lib replacements.
+The stock libraries must come from the user's own firmware; none are
+redistributed. The bridge itself is built from the sources in this directory.
+
+The enforcing integration keeps AT_SECURE enabled, explicitly loads the
+fixed dependency closure, and builds the C workers without a modern C++
+runtime. libval-decode-bridge carries DF_1_GLOBAL (-z global), preserving
+VAL/open/ioctl interposition for later loaded legacy libraries. Plain
+RTLD_GLOBAL alone does not add an ELF to Bionic's relocation global group.
+Legacy plugin remapping defaults to the private codec directory when no
+MT6580_CODEC_LIBDIR is supplied. The older standalone LD_PRELOAD example
+below remains useful for private diagnostics, but init services no longer
+rely on LD_PRELOAD or LD_LIBRARY_PATH. See device/aic/a1260/sepolicy/README.md.
 
 Build with an Android ARM32 NDK compiler, for example:
 

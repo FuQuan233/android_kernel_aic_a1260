@@ -235,4 +235,8 @@ config EXTCON_RTK_TYPE_C
 	  The DHC (Digital Home Hub) RTD series SoC contains a type c module.
 	  This driver will detect the status of the type-c port.
 
+config EXTCON_MT6350_ACCDET
+	tristate "MT6350 AP-EINT headphone detection"
+	depends on MFD_MT6397 && GPIOLIB && INPUT
+
 endif

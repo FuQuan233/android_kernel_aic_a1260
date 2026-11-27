@@ -1448,6 +1448,7 @@ VOID nicRxProcessDataPacket(IN P_ADAPTER_T prAdapter, IN OUT P_SW_RFB_T prSwRfb)
 	BOOLEAN fgIsSkipClass3Chk = FALSE;
 
 	DEBUGFUNC("nicRxProcessDataPacket");
+	prAdapter->prGlueInfo->rHifInfo.pm_rx_data++;
 	/* DBGLOG(INIT, TRACE, ("\n")); */
 
 	ASSERT(prAdapter);
@@ -1780,12 +1781,14 @@ VOID nicRxProcessEventPacket(IN P_ADAPTER_T prAdapter, IN OUT P_SW_RFB_T prSwRfb
 	prGlueInfo = prAdapter->prGlueInfo;
 
 	DBGLOG(INIT, TRACE, ("prEvent->ucEID = 0x%02x\n", prEvent->ucEID));
+	prGlueInfo->rHifInfo.pm_rx_events++;
 	/* Event Handling */
 	switch (prEvent->ucEID) {
 	case EVENT_ID_WARNING_TO_DRIVER:
 		{
 			P_EVENT_LOG_TO_DRIVER_T prEventLog;
 			UINT_32 UpTimeSec, UpTimeMicroSec;
+			prGlueInfo->rHifInfo.pm_rx_warnings++;
 
 			prEventLog = (P_EVENT_LOG_TO_DRIVER_T) (prEvent->aucBuffer);
 			UpTimeSec = prEventLog->WifiUpTime / 1000000;

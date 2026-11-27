@@ -2217,8 +2217,8 @@ static struct wireless_dev *wlanNetCreate(PVOID pvData)
 #endif /* CFG_SUPPORT_TDLS */
 	prWdev->wiphy->max_remain_on_channel_duration = 5000;
 	prWdev->wiphy->mgmt_stypes = mtk_cfg80211_ais_default_mgmt_stypes;
-	prWdev->wiphy->vendor_commands = NULL;
-	prWdev->wiphy->n_vendor_commands = 0;
+	prWdev->wiphy->vendor_commands = mt6580_power_vendor_commands;
+	prWdev->wiphy->n_vendor_commands = ARRAY_SIZE(mt6580_power_vendor_commands);
 	prWdev->wiphy->vendor_events = NULL;
 	prWdev->wiphy->n_vendor_events = 0;
 #ifdef CONFIG_PM
@@ -2778,14 +2778,10 @@ static INT_32 wlanProbe(PVOID pvData)
 			u4ConfigReadLen = 0;
 			printk("CFG_FILE: Read File...\n");
 			if (pucConfigBuf) {
-				if (kalReadToFile("/data/misc/wifi.cfg",
-						  pucConfigBuf, WLAN_CFG_FILE_BUF_SIZE, &u4ConfigReadLen) == 0) {
-					printk(KERN_ERR "CFG_FILE: Read /data/misc/wifi.cfg\n");
-
-				} else if (kalReadToFile("/data/misc/wifi/wifi.cfg",
-							 pucConfigBuf, WLAN_CFG_FILE_BUF_SIZE, &u4ConfigReadLen) == 0) {
-					printk(KERN_ERR "CFG_FILE: Read /data/misc/wifi/wifi.cfg\n");
-				} else if (kalReadToFile("/vendor/etc/firmware/wifi.cfg",
+				/* The Android 17 port uses read-only vendor configuration.
+				 * Kernel threads must not probe private Wi-Fi data dirs.
+				 */
+				if (kalReadToFile("/vendor/etc/firmware/wifi.cfg",
 							 pucConfigBuf, WLAN_CFG_FILE_BUF_SIZE, &u4ConfigReadLen) == 0) {
 					printk(KERN_ERR "CFG_FILE: Read /vendor/etc/firmware/wifi.cfg\n");
 				}

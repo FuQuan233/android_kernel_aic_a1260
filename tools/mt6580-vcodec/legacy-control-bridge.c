@@ -400,6 +400,7 @@ void *dlopen(const char *path, int flags)
 {
 	pthread_once(&loader_once, loader_init);
 	const char *directory = getenv("MT6580_CODEC_LIBDIR");
+	if (!directory || !*directory) directory = "/vendor/lib/mt6580-codec";
 	char mapped[512];
 	if (path && directory && !strncmp(path, "/vendor/lib/", 12)) {
 		const char *name = path + 12;

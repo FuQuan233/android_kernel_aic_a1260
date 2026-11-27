@@ -1,0 +1,29 @@
+What:		/dev/mt6580-perf
+Date:		October 2026
+Contact:		A1260 board maintainers
+Description:
+		A1260 Power HAL frequency QoS votes for the shared CPU0 policy.
+		Opening the device creates independent minimum and maximum
+		requests. Closing its last file reference removes both. The
+		interface never writes clock or voltage registers and does not
+		hold a wakeup source. CPUFreq and thermal maximums still apply.
+
+		One write must contain exactly three little-endian u32 words:
+		minimum kHz, maximum kHz, minimum duration milliseconds. Zero
+		minimum/maximum means no bound. A nonzero minimum requires a
+		1..10000 ms duration; zero minimum requires zero duration. Each
+		nonzero bound must be within the CPU policy's hardware range.
+		If both are nonzero, minimum must not exceed maximum. Invalid
+		writes return EINVAL without changing the existing votes.
+
+		The minimum expires in kernel delayed work. The maximum remains
+		until the next write or close. Each write replaces both bounds
+		for that file only. A timer is not a suspend wakeup alarm; an
+		expired minimum is cleared when work can run after resume. The
+		Power HAL explicitly clears boosts on non-interactive mode.
+
+		Read/pread returns a text snapshot of this file's min_khz,
+		max_khz, remaining_ms and update count, plus aggregate effective
+		QoS limits. Actual resolved limits are exposed by CPUFreq's
+		scaling_min_freq/scaling_max_freq. Seeking to offset zero allows
+		a fresh snapshot. This is a privileged board-specific interface.

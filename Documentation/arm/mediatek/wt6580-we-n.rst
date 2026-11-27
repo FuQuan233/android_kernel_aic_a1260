@@ -3423,3 +3423,101 @@ pending. See mt6580-vcodec-buffers.rst for exact qualifications, the initial
 single-device attach and pre-probe ownership failures, and the alarmtimer
 suspend cancellation retained in the final run. Standard boot/kernel are
 #178; system/vendor media libraries remain unchanged.
+
+USB power-presence wake policy (#216)
+------------------------------------
+
+The #213 overnight Wi-Fi run spent only 36m12s suspended in 10h13m35s
+on battery. The USB enumeration wake source accumulated 8h46m since boot.
+The core's system-resume callback calls the platform enable hook even
+without a cable; the hook rearmed its five-second enumeration guard on
+every unrelated WLAN wakeup.
+
+The MT6350 detector now exposes a non-sleeping cached VBUS-absent query.
+All MUSB enumeration entry points skip their timeout with a valid,
+error-free physical absence sample, including interrupts latched during
+PHY recovery. Unknown state retains the guard. The existing supplier
+device link orders the detector's resume sample before the MUSB consumer.
+Cached pm_state counters expose skipped requests and their USB IRQ bits.
+PHY/clock gating and the CONN retained standby guard are unchanged.
+
+At the user's request the board also selects
+mediatek,keep-awake-while-powered. MT6350 owns a separate untimed wake
+source while physical VBUS is present, including battery-full and gadget
+reconfiguration states. Removing VBUS releases it; the existing bounded
+cable-event wake window remains. This does not force the screen on and
+is a board policy, not an assertion that AOSP always prohibits charging
+suspend. It does not qualify Wi-Fi packet filtering.
+
+The #214 attempt guarded only enable/gadget-stop and failed physical
+standby qualification: enumeration time still grew, with 49 Wi-Fi resume
+cycles and only 26.429s suspended during the unplug interval. #215 was
+an intermediate build, not deployed. #216 includes IRQ guards and the
+power-presence policy. #216 physical unplug/replug passed: the powered
+source relaxed on removal, and the enumeration source remained at two
+activations/eleven events/13.364s through the offline screen-off snapshot.
+There were 175 suppressed requests across the enable/handoff and IRQ
+entry points, with the offline IRQ bitmap 0x01 identifying SUSPEND.
+Reconnection added the next enumeration activation and reacquired the
+powered source. Wi-Fi stayed associated/VALIDATED, with gateway ping
+3/3 and zero network errors or kernel taint.
+
+From screen_off to replugged, the 80.35s wall interval contained 37.83s
+of suspend (47.1%), versus 9.1% in the failed #214 short run. These are
+different short traffic windows, not a controlled energy comparison or
+an overnight battery-life claim. CONN still forces retained standby and
+Wi-Fi still wakes on ordinary HIF activity. Standard boot/kernel are
+updated to #216. Evidence and the local recorder are in
+out/a1260-power-overnight-20261029/.
+
+Android thermal reporting (2026-10-29, kernel #217 unchanged)
+-----------------------------------------------------------
+
+The board AIDL V3 service now exposes the existing soc-thermal and
+mt6350-battery kernel sensors and cpufreq-cpu0 cooling state. Framework
+HAL Ready changes from false to true. Sensor discovery uses kernel type
+names rather than zone indices. CPU passive/critical thresholds are read
+at startup (75/105 Celsius); I/O failures return an error, not invented
+normal values. No SKIN sensor, calibrated battery mitigation, cooling
+power budget or skin forecast is claimed. Headroom remains unavailable.
+
+Lowering only the passive trip to 20 Celsius briefly exercised real
+cooling without heating: state 0/3/0, maximum frequency
+1300000/1001000/1300000 kHz, and Framework CPU callback status 0/1/0.
+The passive trip is restored to 75000; critical remained 105000 throughout.
+Service restart automatically reconnects the Framework. The daemon runs
+as system in hal_thermal_default, with read-only sysfs permissions and no
+domain AVC found in the qualification window. Global permissive mode is
+unchanged. Its two-second monotonic condition wait has no wake lock or
+wakeup alarm; physical unplugged standby with the new daemon remains a
+separate qualification. Product vendor.img is rebuilt; kernel/boot stay
+at #217. Evidence is in out/a1260-thermal-20261029/.
+
+SELinux enforcing integration (2026-10-29, #218)
+-----------------------------------------------
+
+The unchanged device LK boots the new Android image in enforcing mode. Its
+seven differences against the supplied 8.1 LK concern unlock branches and
+UART output, not an identified SELinux override. Raw LK and REA evidence
+are retained privately under out/a1260-selinux-20261029. Both compiled
+board and boot-header permissive arguments are removed. The Android-only
+fragment disables unused devtmpfs; init/ueventd own /dev on tmpfs. Optional
+legacy Wi-Fi configuration no longer probes private /data/misc paths.
+
+Vendor policy enables the existing 6.18 memfd_file capability and assigns
+real GPT, swap, sysfs, property and HAL-instance types. Factory identity
+runs in a read-only domain; init builtins configure USB. No new permissive
+domain or neverallow exception is introduced. Standard userdebug debug
+domains remain. Device data ownership, rather than a capability grant,
+fixes the persisted adb-root enable switch. Startup remains ordinary shell.
+
+The isolated codec C workers explicitly load their fixed private legacy
+dependency closure without a modern C++ dependency. The source VAL bridge
+is linked -z global, retaining Bionic relocation interposition without
+LD_PRELOAD. Both workers were measured with uid1046 and AT_SECURE=1.
+Enforcing shell qualification includes 48 exact H264 frames, 24 MPEG4
+and 24 H263 encoded frames with EOS/reset/recreation, and software scrcpy
+video/audio. Native counters report 104 jobs/104 IRQ, no timeout, fault,
+power error, live buffer or kernel taint. This is not long-run/throughput
+or full-peripheral qualification. Remaining readonly statistics and debug
+property denials are recorded in the device policy notes.

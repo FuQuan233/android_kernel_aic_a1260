@@ -96,6 +96,14 @@ config MTK_MT6580_MODEM_OFF
 	  dedicated DT node must not coexist with a modem firmware driver.
 	  Reserved modem RAM and SPM hardware arbitration masks stay intact.
 
+config MTK_MT6580_PERF
+	tristate "MT6580 A1260 userspace CPU frequency votes"
+	depends on MACH_MT6580 && CPU_FREQ
+	help
+	  Provide per-file frequency QoS votes for the board Power HAL.
+	  Minimum-frequency boosts expire in the kernel; closing the last
+	  file reference removes both bounds. Thermal constraints still apply.
+
 config MTK_REGULATOR_COUPLER
 	bool "MediaTek SoC Regulator Coupler" if COMPILE_TEST
 	default ARCH_MEDIATEK

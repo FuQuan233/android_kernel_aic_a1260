@@ -21,6 +21,7 @@ struct mt6350_usb {
 	struct device *dev;
 	struct regmap *regmap;
 	struct extcon_dev *edev;
+	struct wakeup_source *powered_ws;
 	struct mutex lock;
 	int irq, error;
 	u32 events, con0, status;
@@ -48,6 +49,16 @@ static int mt6350_usb_sample(struct mt6350_usb *usb, bool irq_event)
 	usb->status = status;
 	online = !!(status & MT6350_PCHR_CHRDET);
 	if (!usb->valid || online != usb->online) {
+		/* Board policy: physical power keeps the CPU available, without
+		 * forcing the display on. Own this separately from cable-event
+		 * timeouts and from gadget/adbd teardown or bus suspend.
+		 */
+		if (usb->powered_ws) {
+			if (online)
+				__pm_stay_awake(usb->powered_ws);
+			else
+				__pm_relax(usb->powered_ws);
+		}
 		ret = extcon_set_state_sync(usb->edev, EXTCON_USB, online);
 		if (ret)
 			goto out;
@@ -80,10 +91,10 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr, cha
 
 	/* Cached snapshot; do not access a suspended supplier from sysfs. */
 	mutex_lock(&usb->lock);
-	len = sysfs_emit(buf, "irq=%d events=%u online=%u valid=%u error=%d wake_armed=%u\n"
+	len = sysfs_emit(buf, "irq=%d events=%u online=%u valid=%u error=%d wake_armed=%u keep_awake_while_powered=%u\n"
 			"con0=%04x chrstatus=%04x\n",
 			usb->irq, usb->events, usb->online, usb->valid, usb->error,
-			usb->wake_armed, usb->con0, usb->status);
+			usb->wake_armed, !!usb->powered_ws, usb->con0, usb->status);
 	mutex_unlock(&usb->lock);
 	return len;
 }
@@ -99,6 +110,11 @@ static void mt6350_usb_wakeup_cleanup(void *data)
 	if (usb->wake_armed)
 		disable_irq_wake(usb->irq);
 	device_init_wakeup(usb->dev, false);
+}
+
+static void mt6350_usb_powered_cleanup(void *data)
+{
+	wakeup_source_unregister(data);
 }
 
 static int mt6350_usb_probe(struct platform_device *pdev)
@@ -126,6 +142,15 @@ static int mt6350_usb_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	platform_set_drvdata(pdev, usb);
+	if (device_property_read_bool(dev, "mediatek,keep-awake-while-powered")) {
+		usb->powered_ws = wakeup_source_register(dev, "mt6350-usb-powered");
+		if (!usb->powered_ws)
+			return -ENOMEM;
+		ret = devm_add_action_or_reset(dev, mt6350_usb_powered_cleanup,
+					      usb->powered_ws);
+		if (ret)
+			return ret;
+	}
 	ret = mt6350_usb_sample(usb, false);
 	if (ret)
 		return dev_err_probe(dev, ret, "Cannot read VBUS status\n");
@@ -199,6 +224,18 @@ bool mt6350_usb_suspend_ready(struct device *dev)
 		!READ_ONCE(usb->error) && READ_ONCE(usb->wake_armed);
 }
 EXPORT_SYMBOL_GPL(mt6350_usb_suspend_ready);
+
+bool mt6350_usb_vbus_absent(struct device *dev)
+{
+	struct mt6350_usb *usb;
+
+	if (dev->driver != &mt6350_usb_driver.driver)
+		return false;
+	usb = dev_get_drvdata(dev);
+	return READ_ONCE(usb->valid) && !READ_ONCE(usb->online) &&
+		!READ_ONCE(usb->error);
+}
+EXPORT_SYMBOL_GPL(mt6350_usb_vbus_absent);
 
 module_platform_driver(mt6350_usb_driver);
 

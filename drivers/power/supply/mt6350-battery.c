@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* MT6350 AUXADC battery monitoring, using the MT6580 BSP conversion factors. */
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/iopoll.h>
 #include <linux/ktime.h>
@@ -22,6 +23,7 @@
 struct mt6350_battery {
 	struct device *dev;
 	struct regmap *regmap;
+	struct clk *auxadc_clk;
 	struct power_supply *psy;
 	struct power_supply *charger;
 	struct power_supply_battery_info *info;
@@ -118,7 +120,7 @@ static int mt6350_battery_adc(struct mt6350_battery *bat, int channel,
 }
 
 /* Only this driver requests AUXADC channels; serialize conversions and cache. */
-static int mt6350_battery_sample(struct mt6350_battery *bat)
+static int mt6350_battery_sample_raw(struct mt6350_battery *bat)
 {
 	unsigned int status;
 	int voltage, thermistor, temp, ret, i, sum = 0;
@@ -145,6 +147,21 @@ static int mt6350_battery_sample(struct mt6350_battery *bat)
 	bat->temp = temp;
 	bat->present = !(status & BIT(12));
 	return 0;
+}
+
+/* AUXADC also needs the RF reference that was previously left by firmware.
+ * Hold a real shared CCF reference for the entire conversion transaction.
+ */
+static int mt6350_battery_sample(struct mt6350_battery *bat)
+{
+	int ret;
+
+	ret = clk_prepare_enable(bat->auxadc_clk);
+	if (ret)
+		return ret;
+	ret = mt6350_battery_sample_raw(bat);
+	clk_disable_unprepare(bat->auxadc_clk);
+	return ret;
 }
 
 static int mt6350_battery_hw_ocv(struct mt6350_battery *bat, int *uv)
@@ -637,6 +654,10 @@ static int mt6350_battery_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	bat->dev = &pdev->dev;
 	bat->regmap = chip->regmap;
+	bat->auxadc_clk = devm_clk_get_optional(bat->dev, "auxadc");
+	if (IS_ERR(bat->auxadc_clk))
+		return dev_err_probe(bat->dev, PTR_ERR(bat->auxadc_clk),
+				     "AUXADC reference clock unavailable\n");
 	platform_set_drvdata(pdev, bat);
 	bat->error = -EAGAIN;
 	mutex_init(&bat->lock);

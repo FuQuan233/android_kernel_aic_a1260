@@ -63,6 +63,7 @@ struct mtk_glue {
 	bool clocks_gated, phy_suspended, pm_masked;
 	u32 pm_l1_mask, pm_sleeps, pm_resumes, pm_skips;
 	u32 pm_bound, pm_speed;
+	u32 enum_skipped, enum_offline_usb;
 	bool pm_vbus_ready;
 	int pm_error;
 };
@@ -161,6 +162,31 @@ static void mtk_otg_switch_exit(struct mtk_glue *glue)
 	return usb_role_switch_unregister(glue->role_sw);
 }
 
+static bool mtk_musb_vbus_absent(struct mtk_glue *glue)
+{
+	/* These hooks can run under musb->lock: use the PMIC's cached
+	 * physical detection, never sleeping regmap I/O or stale USB speed.
+	 * Missing detection or read errors retain the enumeration guard.
+	 */
+	return glue->vbus_detector &&
+		mt6350_usb_vbus_absent(glue->vbus_detector);
+}
+
+static void mtk_musb_enumeration_wake(struct mtk_glue *glue, u8 usb_irq)
+{
+	if (!glue->enumeration_ws)
+		return;
+	/* PHY recovery can latch USB interrupts even without physical VBUS.
+	 * Treat every enumeration entry point alike, including those IRQs.
+	 */
+	if (mtk_musb_vbus_absent(glue)) {
+		glue->enum_skipped++;
+		glue->enum_offline_usb |= usb_irq;
+		return;
+	}
+	__pm_wakeup_event(glue->enumeration_ws, MT6580_GADGET_HANDOFF_MS);
+}
+
 static irqreturn_t generic_interrupt(int irq, void *__hci)
 {
 	unsigned long flags;
@@ -182,7 +208,7 @@ static irqreturn_t generic_interrupt(int irq, void *__hci)
 	if (glue->mt6580 && !is_host_active(musb)) {
 		if (musb->int_usb & MUSB_INTR_RESUME) {
 			pm_stay_awake(musb->controller);
-			__pm_wakeup_event(glue->enumeration_ws, MT6580_GADGET_HANDOFF_MS);
+			mtk_musb_enumeration_wake(glue, musb->int_usb);
 		}
 		if (musb->int_usb & (MUSB_INTR_SUSPEND | MUSB_INTR_DISCONNECT)) {
 			/* RESET only starts enumeration; it does not prove the
@@ -194,12 +220,12 @@ static irqreturn_t generic_interrupt(int irq, void *__hci)
 			if ((musb->int_usb & MUSB_INTR_SUSPEND) &&
 			    !(musb->int_usb & MUSB_INTR_DISCONNECT) &&
 			    musb->gadget_driver && musb->g.state != USB_STATE_CONFIGURED)
-				__pm_wakeup_event(glue->enumeration_ws, MT6580_GADGET_HANDOFF_MS);
+				mtk_musb_enumeration_wake(glue, musb->int_usb);
 			pm_relax(musb->controller);
 		}
 		if (musb->int_usb & MUSB_INTR_RESET) {
 			pm_stay_awake(musb->controller);
-			__pm_wakeup_event(glue->enumeration_ws, MT6580_GADGET_HANDOFF_MS);
+			mtk_musb_enumeration_wake(glue, musb->int_usb);
 		}
 	}
 
@@ -397,12 +423,14 @@ static void mtk_musb_enable(struct musb *musb)
 		musb_writel(musb->mregs, USB_L1INTM, glue->pm_l1_mask);
 		glue->pm_masked = false;
 	}
-	/* Keep the enumeration window awake through RESET and configuration.
-	 * A RESET alone does not prove a working host link. With no host the
-	 * timeout permits sleep.
+	/* Keep actual cable enumeration awake through RESET/configuration.
+	 * The core also calls enable on every system resume. Without VBUS,
+	 * unrelated WLAN wakeups must not restart this five-second timeout.
+	 * The detector supplier resumes before this consumer and refreshes
+	 * its physical VBUS sample before we reach this callback.
 	 */
-	if (glue->enumeration_ws && musb->gadget_driver && !is_host_active(musb))
-		__pm_wakeup_event(glue->enumeration_ws, MT6580_GADGET_HANDOFF_MS);
+	if (musb->gadget_driver && !is_host_active(musb))
+		mtk_musb_enumeration_wake(glue, 0);
 }
 
 static void mtk_musb_disable(struct musb *musb)
@@ -419,7 +447,7 @@ static void mtk_musb_disable(struct musb *musb)
 	 */
 	if (!is_host_active(musb) && musb->gadget_driver &&
 	    musb_get_state(musb) == OTG_STATE_UNDEFINED)
-		__pm_wakeup_event(glue->enumeration_ws, MT6580_GADGET_HANDOFF_MS);
+		mtk_musb_enumeration_wake(glue, 0);
 	pm_relax(musb->controller);
 }
 
@@ -674,6 +702,11 @@ static int mtk_musb_probe(struct platform_device *pdev)
 	}
 
 	pinfo = mtk_dev_info;
+	/* This SoC has one controller. Keep its wakeup-statistics path stable
+	 * across deferred probes so Android can give it a narrow sysfs label.
+	 */
+	if (glue->mt6580)
+		pinfo.id = PLATFORM_DEVID_NONE;
 	pinfo.parent = dev;
 	pinfo.res = pdev->resource;
 	pinfo.num_res = pdev->num_resources;
@@ -800,10 +833,13 @@ static ssize_t pm_state_show(struct device *dev, struct device_attribute *attr, 
 	/* Cached: reading this attribute never wakes or touches the USB core. */
 	return sysfs_emit(buf,
 		"gated=%u masked=%u sleeps=%u resumes=%u skips=%u error=%d "
-		"l1_mask=%08x phy_off=%u bound=%u speed=%u vbus_ready=%u\n",
+		"l1_mask=%08x phy_off=%u bound=%u speed=%u vbus_ready=%u "
+		"vbus_absent=%u enum_skipped=%u enum_offline_usb=%02x\n",
 		glue->clocks_gated, glue->pm_masked, glue->pm_sleeps,
 		glue->pm_resumes, glue->pm_skips, glue->pm_error, glue->pm_l1_mask,
-		glue->phy_suspended, glue->pm_bound, glue->pm_speed, glue->pm_vbus_ready);
+		glue->phy_suspended, glue->pm_bound, glue->pm_speed, glue->pm_vbus_ready,
+		mtk_musb_vbus_absent(glue), READ_ONCE(glue->enum_skipped),
+		READ_ONCE(glue->enum_offline_usb));
 }
 static DEVICE_ATTR_RO(pm_state);
 

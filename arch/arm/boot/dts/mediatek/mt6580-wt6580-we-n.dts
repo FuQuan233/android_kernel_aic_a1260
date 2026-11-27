@@ -468,6 +468,19 @@
 			interrupt-controller;
 			#interrupt-cells = <2>;
 
+			accdet {
+				compatible = "mediatek,mt6350-accdet";
+				insert-gpios = <&pio 3 GPIO_ACTIVE_HIGH>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&headphone_detect_pin>;
+			};
+
+			mt6350_codec: audio-codec {
+				compatible = "mediatek,mt6350-codec";
+				status = "disabled";
+				#sound-dai-cells = <0>;
+			};
+
 			keys {
 				compatible = "mediatek,mt6350-keys";
 				mediatek,long-press-mode = <1>;
@@ -478,7 +491,7 @@
 				};
 			};
 
-			battery {
+			pmic_battery: battery {
 				compatible = "mediatek,mt6350-battery";
 				monitored-battery = <&battery_cell>;
 				power-supplies = <&charger>;
@@ -504,6 +517,7 @@
 			usb_vbus: usb {
 				compatible = "mediatek,mt6350-usb";
 				wakeup-source;
+				mediatek,keep-awake-while-powered;
 			};
 		};
 	};
@@ -552,6 +566,14 @@
 		interrupt-controller;
 		#interrupt-cells = <2>;
 		interrupts = <GIC_SPI 94 IRQ_TYPE_LEVEL_HIGH>;
+
+		headphone_detect_pin: headphone-detect-pin {
+			pins {
+				pinmux = <(MTK_PIN_NO(3) | 6)>;
+				input-enable;
+				bias-disable;
+			};
+		};
 
 		pmic_irq_pin: pmic-irq-pin {
 			pins {
@@ -634,6 +656,16 @@
 			};
 		};
 
+		infrared_pins: infrared-pins {
+			pins {
+				pinmux = <(MTK_PIN_NO(65) | 0)>,
+					 <(MTK_PIN_NO(67) | 0)>,
+					 <(MTK_PIN_NO(69) | 0)>;
+				input-enable;
+				bias-disable;
+			};
+		};
+
 		touch_pins: touch-pins {
 			pins {
 				pinmux = <(MTK_PIN_NO(5) | 6)>;
@@ -657,6 +689,17 @@
 		pinctrl-0 = <&i2c0_pins>;
 		#address-cells = <1>;
 		#size-cells = <0>;
+
+		infrared@50 {
+			compatible = "aic,a1260-ir";
+			/* Shipping driver overrides the original misleading reg=0x10. */
+			reg = <0x50>;
+			enable-gpios = <&pio 67 GPIO_ACTIVE_HIGH>;
+			reset-gpios = <&pio 69 GPIO_ACTIVE_LOW>;
+			handshake-gpios = <&pio 65 GPIO_ACTIVE_HIGH>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&infrared_pins>;
+		};
 
 		charger: charger@6b {
 			compatible = "ti,bq24296";
@@ -730,6 +773,20 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 
+		imu@68 {
+			compatible = "invensense,mpu6500";
+			reg = <0x68>;
+			/* Original MPU6500 board direction 6: X, -Y, -Z. */
+			mount-matrix = "1", "0", "0",
+				       "0", "-1", "0",
+				       "0", "0", "-1";
+			/*
+			 * The original driver polls. Its generic gyro EINT node
+			 * does not establish a physical data-ready connection.
+			 * Retain the firmware supplies until their rails are known.
+			 */
+		};
+
 		remote_aux_gpio: gpio@5b {
 			compatible = "awinic,aw9106";
 			reg = <0x5b>;
@@ -742,6 +799,23 @@
 			reset-gpios = <&pio 73 GPIO_ACTIVE_LOW>;
 			pinctrl-names = "default";
 			pinctrl-0 = <&remote_aux_irq_pin>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led@0 {
+				reg = <0>;
+				label = "a1260:red:status";
+			};
+
+			led@1 {
+				reg = <1>;
+				label = "a1260:green:status";
+			};
+
+			led@2 {
+				reg = <2>;
+				label = "a1260:blue:status";
+			};
 		};
 	};
 

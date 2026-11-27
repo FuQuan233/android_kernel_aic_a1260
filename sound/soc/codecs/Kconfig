@@ -2706,6 +2706,11 @@ config SND_SOC_ML26124
 	tristate
 	depends on I2C
 
+config SND_SOC_MT6350
+	tristate "MediaTek MT6350 Codec"
+	depends on MFD_MT6397
+	select REGMAP
+
 config SND_SOC_MT6351
 	tristate "MediaTek MT6351 Codec"
 

@@ -1,0 +1,28 @@
+WT6580 WE N MPU6500
+==================
+
+The A1260 has an MPU6500 at I2C2 address 0x68. A combined I2C read of
+WHO_AM_I (0x75) returned 0x70 before the driver was bound. The original
+device's saved config enables CONFIG_MTK_MPU6500GY. Both MPU6500 custom
+DT entries specify board direction 6, corresponding to X, -Y, -Z in the
+BSP hwmsen conversion table.
+
+Use CONFIG_IIO and CONFIG_INV_MPU6050_I2C with the existing upstream
+inv_mpu6050 driver. The generic legacy gyroscope EINT entry is not evidence
+of a connected data-ready signal. No IRQ or wakeup-source is specified:
+the driver supports direct reads without a hardware-triggered buffer.
+The binding's required interrupt has been relaxed to match that existing
+driver capability. FIFO and wake-on-motion still require a verified IRQ.
+
+The old power_id is 0xffff. Physical VDD/VDDIO rails have not been identified;
+the firmware supply configuration is retained through dummy regulators.
+The chip's runtime and system suspend paths remain under driver control.
+Do not substitute an unrelated PMIC LDO based only on its voltage.
+
+Kernel #222 probes mpu6500 and exposes the six raw channels, scales and
+mount matrices. Observed scales are 0.000598 m/s^2 per count and
+0.001064724 rad/s per count, with sampling_frequency=50 Hz. Direct reads
+returned nonzero acceleration and angular velocity; after reads cease,
+runtime_status becomes suspended after the driver's 2000 ms idle delay.
+No buffer/atomic six-axis snapshot or physical wakeup qualification is
+claimed. Android service details are in device/aic/a1260/sensors/README.md.

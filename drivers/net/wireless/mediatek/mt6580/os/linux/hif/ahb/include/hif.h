@@ -135,6 +135,10 @@ typedef struct _GL_HIF_INFO_T {
 	u32 pm_suspends, pm_resumes, pm_irqs;
 	u32 pm_fw_owned, pm_sleepy, pm_flags, pm_whlpcr;
 	int pm_error;
+	bool pm_arp_requested, pm_arp_active;
+	u32 pm_arp_ipv4, pm_arp_updates;
+	int pm_arp_error;
+	u32 pm_rx_data, pm_rx_events, pm_rx_warnings;
 
 	/* General */
 	VOID *Dev;		/* struct device */

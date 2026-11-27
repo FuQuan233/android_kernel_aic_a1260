@@ -10,8 +10,14 @@ struct device;
 #if IS_REACHABLE(CONFIG_EXTCON_MT6350)
 /* Cached, non-sleeping query after the detector's normal suspend. */
 bool mt6350_usb_suspend_ready(struct device *dev);
+/* True only for a valid, error-free cached sample with no physical VBUS. */
+bool mt6350_usb_vbus_absent(struct device *dev);
 #else
 static inline bool mt6350_usb_suspend_ready(struct device *dev)
+{
+	return false;
+}
+static inline bool mt6350_usb_vbus_absent(struct device *dev)
 {
 	return false;
 }

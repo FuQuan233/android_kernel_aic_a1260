@@ -95,10 +95,15 @@
 #define F26M_KEEP_XTAL		BIT(2)
 #define F26M_KEEP_FIRMWARE	BIT(3)
 #define F26M_KEEP_USB		BIT(4)
+#define F26M_KEEP_AUDIO		BIT(5)
 /* BSP CPU/infra/DDRPHY/VCORE/PASR/DPD/SODI-EMI/MAINPLL/CPU-DVS disable. */
 #define PCM_RETAIN_FLAGS	(GENMASK(5, 0) | GENMASK(9, 7))
-#define PCM_WAKE_SOURCES	(BIT(0) | BIT(2) | BIT(3) | BIT(5) | BIT(14) | \
-				 BIT(15) | BIT(22) | BIT(26))
+#define PCM_WAKE_SOURCES	(BIT(0) | BIT(2) | BIT(3) | BIT(5) | BIT(6) | BIT(10) | \
+				 BIT(14) | BIT(15) | BIT(22) | BIT(26))
+#define SPM_CONN_POWER_ON	BIT(1)
+#define SPM_CONN_REQ_MASK_B	BIT(23)
+#define SPM_CONN_REQUESTS	(BIT(14) | BIT(15)) /* R13: SRCLKENA / APSRC. */
+#define SPM_CONN_WAKE_SOURCES	(BIT(6) | BIT(10)) /* CONN_WDT / CONN2AP. */
 
 static const u16 pcm_saved_regs[] = {
 	PCM_CON0, PCM_CON1, PCM_IM_PTR, PCM_IM_LEN,
@@ -119,6 +124,7 @@ struct mt6580_pcm_wake {
 	u32 pwr_io, flags, src_req, flags_expected;
 	u32 pwr_io_expected, r0, r0_blockers;
 	u32 src_before, src_expected, src_blockers, r13_before, usb_ready;
+	u32 conn_blockers;
 	u32 poweron0, poweron1, clk_con, standby, mmddr;
 	u32 settle_before, settle_md, settle_programmed, settle_applied;
 	u32 settle_wake, settle_restored;
@@ -196,6 +202,7 @@ struct mt6580_spm {
 	suspend_state_t last_state;
 	unsigned int deep_requests, deep_fallbacks;
 	u32 fallback_source, fallback_r0, fallback_infra;
+	u32 fallback_conn, conn_deep_entries;
 	bool deep_fallback;
 	struct mt6580_cpu0_context cpu0;
 	u32 irq_status;
@@ -422,7 +429,9 @@ int mt6580_spm_cpu0_idle(void)
 		idle->blocked_pcm++;
 		return -EBUSY;
 	}
-	ret = mt6580_mcusys_idle_check(spm->clock_ctl[1]);
+	ret = mt6580_audio_idle_check(spm->clock_ctl[0]);
+	if (!ret)
+		ret = mt6580_mcusys_idle_check(spm->clock_ctl[1]);
 	if (ret) {
 		idle->blocked_clocks++;
 		idle->admission_error = ret;
@@ -649,6 +658,8 @@ static void mt6580_pcm_source_requests(struct mt6580_spm *spm)
 	wake->clk_con = readl(spm->base + SPM_CLK_CON);
 	wake->standby = readl(spm->base + SPM_AP_STANDBY);
 	wake->mmddr = readl(spm->base + PCM_MMDDR_MASK);
+	if (mt6580_audio_idle_check(spm->clock_ctl[0]))
+		wake->src_blockers |= F26M_KEEP_AUDIO;
 	for (i = 0; i < spm->num_uarts; i++)
 		if (!mt6580_uart_sleep_ready(spm->uarts[i]))
 			wake->src_blockers |= F26M_KEEP_UART;
@@ -672,6 +683,27 @@ static void mt6580_pcm_source_requests(struct mt6580_spm *spm)
 	if (wake->src_blockers)
 		wake->src_expected |= PCM_F26M_REQ;
 	writel(wake->src_expected, spm->base + PCM_SRC_REQ);
+}
+
+static void mt6580_pcm_check_conn(struct mt6580_spm *spm)
+{
+	struct mt6580_pcm_wake *wake = &spm->wake;
+
+	if (!((wake->power_before | wake->power2_before) & SPM_CONN_POWER_ON))
+		return;
+	/* BSP suspend_ctrl.conn_mask=0 leaves AP_STANDBY[23] set: CONN
+	 * requests remain inputs to PCM throughout suspend, including after
+	 * this snapshot. CONN stays powered and firmware can request 26M/DDR
+	 * for beacons/traffic. Power-on alone is not a request to keep AP up.
+	 * Do not infer readiness from a cached WLAN ownership flag: this also
+	 * has to cover WMT/Bluetooth and requests arriving after CPU power-off.
+	 */
+	if ((wake->power_before ^ wake->power2_before) & SPM_CONN_POWER_ON)
+		wake->conn_blockers |= BIT(0);
+	if (!(wake->standby & SPM_CONN_REQ_MASK_B))
+		wake->conn_blockers |= BIT(1);
+	if (wake->r13_before & SPM_CONN_REQUESTS)
+		wake->conn_blockers |= BIT(2);
 }
 
 static void mt6580_pcm_wake_snapshot(struct mt6580_spm *spm)
@@ -876,15 +908,18 @@ static int mt6580_pcm_run(struct mt6580_spm *spm, enum mt6580_pcm_profile profil
 	writel(0, spm->base + 0xb00);
 	mt6580_pcm_source_requests(spm);
 	if (spm->wake.r0_requested) {
+		mt6580_pcm_check_conn(spm);
 		if (mode != 2)
 			spm->wake.r0_blockers |= BIT(0);
 		if (spm->wake.src_blockers)
 			spm->wake.r0_blockers |= BIT(1);
 		if ((spm->wake.power_before | spm->wake.power2_before) &
-		    (BIT(0) | BIT(1) | BIT(3) | BIT(4) | BIT(5)))
+		    (BIT(0) | BIT(3) | BIT(4) | BIT(5)))
 			spm->wake.r0_blockers |= BIT(2);
 		if (spm->wake.r13_before & (GENMASK(4, 0) | BIT(14) | BIT(15)))
 			spm->wake.r0_blockers |= BIT(3);
+		if (spm->wake.conn_blockers)
+			spm->wake.r0_blockers |= BIT(4);
 		if (spm->wake.r0_blockers)
 			return -EBUSY;
 		/* Prepare R0 with F26M forced before the separate, guarded
@@ -943,6 +978,14 @@ static int mt6580_pcm_run(struct mt6580_spm *spm, enum mt6580_pcm_profile profil
 	if (readl(spm->base + PCM_FLAGS) != spm->wake.flags_expected ||
 	    readl(spm->base + PCM_SRC_REQ) != spm->wake.src_expected)
 		return -EIO;
+	/* Never hand off an active CONN domain with its hardware requests or
+	 * direct wake interrupts masked, even if its earlier snapshot was idle.
+	 */
+	if (spm->wake.r0_requested &&
+	    ((spm->wake.power_before | spm->wake.power2_before) & SPM_CONN_POWER_ON) &&
+	    (!(readl(spm->base + SPM_AP_STANDBY) & SPM_CONN_REQ_MASK_B) ||
+	     (readl(spm->base + SPM_WAKE_MASK) & SPM_CONN_WAKE_SOURCES)))
+		return -EBUSY;
 	if (spm->wake.axi26_requested) {
 		spm->axi.mainpll_requested = spm->wake.mainpll_requested;
 		ret = mt6580_axi_sleep_prepare(spm->clock_ctl[0], spm->clock_ctl[1],
@@ -1092,6 +1135,7 @@ static int mt6580_spm_enter(suspend_state_t state)
 	spm->fallback_source = 0;
 	spm->fallback_r0 = 0;
 	spm->fallback_infra = 0;
+	spm->fallback_conn = 0;
 	profile = state == PM_SUSPEND_MEM ? MT6580_PCM_DEEP : MT6580_PCM_QUALIFY;
 	if (state == PM_SUSPEND_MEM)
 		spm->deep_requests++;
@@ -1123,11 +1167,15 @@ retry:
 		spm->fallback_source = spm->wake.src_blockers;
 		spm->fallback_r0 = spm->wake.r0_blockers;
 		spm->fallback_infra = spm->wake.infra_blockers;
+		spm->fallback_conn = spm->wake.conn_blockers;
 		profile = MT6580_PCM_RETAIN;
 		goto retry;
 	}
 	if (!ret)
 		ret = restore;
+	if (!ret && profile == MT6580_PCM_DEEP && spm->wake.pcm_started &&
+	    (spm->wake.power_before & SPM_CONN_POWER_ON))
+		spm->conn_deep_entries++;
 out:
 	spm->last_error = ret;
 	return ret;
@@ -1168,6 +1216,7 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr, cha
 	len = sysfs_emit(buf, "mode=retained-run pcm_words=%zu dma=%pad\n"
 			 "entry state=%u cpu0_mode=%u fallback=%u deep_requests=%u deep_fallbacks=%u\n"
 			 "fallback source=%08x r0=%08x infra=%08x\n"
+			 "conn deep_entries=%u blockers=%08x fallback=%08x\n"
 			 "axi26 requested=%u prepared=%u parked=%u entries=%u resumes=%u error=%d\n"
 			 "axi_mux=%08x/%08x/%08x/%08x cpu_mux=%08x/%08x\n"
 			 "mainpll con0=%08x/%08x con1=%08x/%08x con2=%08x/%08x\n"
@@ -1198,6 +1247,7 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr, cha
 			 spm->last_state, spm->wake.cpu0_mode, spm->deep_fallback,
 			 spm->deep_requests, spm->deep_fallbacks,
 			 spm->fallback_source, spm->fallback_r0, spm->fallback_infra,
+			 spm->conn_deep_entries, spm->wake.conn_blockers, spm->fallback_conn,
 			 spm->wake.axi26_requested, spm->axi.prepared, spm->axi.parked,
 			 spm->axi.entries, spm->axi.resumes, spm->axi.error,
 			 spm->axi.mux_before, spm->axi.mux_parked,

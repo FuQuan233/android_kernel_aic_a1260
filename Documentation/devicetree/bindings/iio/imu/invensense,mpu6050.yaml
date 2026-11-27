@@ -47,6 +47,7 @@ properties:
     maxItems: 1
 
   interrupts:
+    description: Optional for direct register reads; required for FIFO capture and wake-on-motion.
     maxItems: 1
 
   vdd-supply: true
@@ -86,7 +87,6 @@ unevaluatedProperties: false
 required:
   - compatible
   - reg
-  - interrupts
 
 examples:
   - |

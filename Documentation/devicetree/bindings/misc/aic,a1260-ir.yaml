@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/misc/aic,a1260-ir.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: AIC A1260 external infrared controller
+
+maintainers:
+  - FuQuan <i@fuquan.moe>
+
+description: |
+  Board-specific external controller with an I2C byte protocol and shared
+  handshake/boot-mode pin. The shipping driver forces 7-bit address 0x50,
+  overriding the original firmware DT's misleading reg=0x10. The controller
+  silicon and firmware identity have not yet been established.
+
+properties:
+  compatible:
+    const: aic,a1260-ir
+  reg:
+    maxItems: 1
+  enable-gpios:
+    maxItems: 1
+    description: Active-high controller power enable.
+  reset-gpios:
+    maxItems: 1
+    description: Active-low controller reset.
+  handshake-gpios:
+    maxItems: 1
+    description: GPIO handshake and reset-time boot selection.
+
+required:
+  - compatible
+  - reg
+  - enable-gpios
+  - reset-gpios
+  - handshake-gpios
+
+additionalProperties: false
