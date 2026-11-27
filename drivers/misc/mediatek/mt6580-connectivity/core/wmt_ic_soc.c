@@ -951,18 +951,20 @@ static INT32 mtk_wcn_soc_sw_init(P_WMT_HIF_CONF pWmtHifConf)
 		}
 	}
 #if CFG_WMT_POWER_ON_DLM
-	iRet = wmt_core_init_script(wmt_power_on_dlm_table, osal_array_size(wmt_power_on_dlm_table));
-	if (iRet) {
-        WMT_ERR_FUNC("wmt_power_on_dlm_table fail(%d)\n", iRet);
-        return iRet;
-    }
-	WMT_INFO_FUNC("wmt_power_on_dlm_table ok\n");
+	if (wmt_ic_ops_soc.icId != 0x6572) {
+		iRet = wmt_core_init_script(wmt_power_on_dlm_table,
+					   osal_array_size(wmt_power_on_dlm_table));
+		if (iRet)
+			return iRet;
+	}
 #endif
     /* Owner 8.1 powers VCN28 for EFUSE before patch transfer. */
-    ctrlPa1 = EFUSE_PALDO;
-    ctrlPa2 = PALDO_ON;
-    iRet = wmt_core_ctrl(WMT_CTRL_SOC_PALDO_CTRL, &ctrlPa1, &ctrlPa2);
-    if (iRet) return iRet;
+    if (wmt_ic_ops_soc.icId == 0x6580) {
+        ctrlPa1 = EFUSE_PALDO;
+        ctrlPa2 = PALDO_ON;
+        iRet = wmt_core_ctrl(WMT_CTRL_SOC_PALDO_CTRL, &ctrlPa1, &ctrlPa2);
+        if (iRet) return iRet;
+    }
 	/* 6. download patch */
 #if CFG_WMT_MULTI_PATCH
 	/* 6.1 Let launcher to search patch info */
@@ -980,11 +982,14 @@ static INT32 mtk_wcn_soc_sw_init(P_WMT_HIF_CONF pWmtHifConf)
 	WMT_INFO_FUNC("patch total num = [%d]\n", patch_num);
 
 #if CFG_WMT_PATCH_DL_OPTM
-	iRet = wmt_core_init_script(set_mcuclk_table_1, osal_array_size(set_mcuclk_table_1));
-	if (iRet) {
-        WMT_ERR_FUNC("set_mcuclk_table_1 fail(%d)\n", iRet);
-        goto efuse_done;
-    }
+	if (wmt_ic_ops_soc.icId != 0x6572) {
+		iRet = wmt_core_init_script(set_mcuclk_table_1,
+					   osal_array_size(set_mcuclk_table_1));
+		if (iRet) {
+			WMT_ERR_FUNC("set_mcuclk_table_1 fail(%d)\n", iRet);
+			goto efuse_done;
+		}
+	}
 #endif
 	/* 6.3 Multi-patch Patch download */
 	for (patch_index = 0; patch_index < patch_num; patch_index++) {
@@ -1001,11 +1006,14 @@ static INT32 mtk_wcn_soc_sw_init(P_WMT_HIF_CONF pWmtHifConf)
 	}
 
 #if CFG_WMT_PATCH_DL_OPTM
-	iRet = wmt_core_init_script(set_mcuclk_table_2, osal_array_size(set_mcuclk_table_2));
-	if (iRet) {
-        WMT_ERR_FUNC("set_mcuclk_table_2 fail(%d)\n", iRet);
-        goto efuse_done;
-    }
+	if (wmt_ic_ops_soc.icId != 0x6572) {
+		iRet = wmt_core_init_script(set_mcuclk_table_2,
+					   osal_array_size(set_mcuclk_table_2));
+		if (iRet) {
+			WMT_ERR_FUNC("set_mcuclk_table_2 fail(%d)\n", iRet);
+			goto efuse_done;
+		}
+	}
 #endif
 
 #else
@@ -1023,6 +1031,9 @@ static INT32 mtk_wcn_soc_sw_init(P_WMT_HIF_CONF pWmtHifConf)
 	}
 #endif
 
+
+    if (wmt_ic_ops_soc.icId != 0x6580)
+        goto efuse_done;
 
     /* Do not infer calibration from an initialized response buffer. Read
      * the live FW response and validate opcode/length/EFUSE selector first. */
@@ -1045,11 +1056,13 @@ static INT32 mtk_wcn_soc_sw_init(P_WMT_HIF_CONF pWmtHifConf)
     iRet = mt6580_consys_set_vcn33(efuse_d3_vcn33);
     if (iRet) WMT_ERR_FUNC("Real EFUSE level %u regulator apply failed (%d)\n", efuse_d3_vcn33, iRet);
 efuse_done:
-    ctrlPa1 = EFUSE_PALDO;
-    ctrlPa2 = PALDO_OFF;
-    efuse_close_result = wmt_core_ctrl(WMT_CTRL_SOC_PALDO_CTRL, &ctrlPa1, &ctrlPa2);
-    if (efuse_close_result) WMT_ERR_FUNC("EFUSE VCN28 release failed (%d)\n", efuse_close_result);
-    if (!iRet) iRet = efuse_close_result;
+    if (wmt_ic_ops_soc.icId == 0x6580) {
+        ctrlPa1 = EFUSE_PALDO;
+        ctrlPa2 = PALDO_OFF;
+        efuse_close_result = wmt_core_ctrl(WMT_CTRL_SOC_PALDO_CTRL, &ctrlPa1, &ctrlPa2);
+        if (efuse_close_result) WMT_ERR_FUNC("EFUSE VCN28 release failed (%d)\n", efuse_close_result);
+        if (!iRet) iRet = efuse_close_result;
+    }
     if (iRet) return iRet;
 
 #if CFG_WMT_FILTER_MODE_SETTING
@@ -1994,7 +2007,7 @@ static INT32 mtk_wcn_soc_patch_dwn(UINT32 index)
 	 */
 	patchSize -= sizeof(WMT_PATCH);
 	pbuf += sizeof(WMT_PATCH);
-	patchSizePerFrag = DEFAULT_PATCH_FRAG_SIZE;
+	patchSizePerFrag = wmt_ic_ops_soc.icId == 0x6572 ? 240 : DEFAULT_PATCH_FRAG_SIZE;
 	/* reserve 1st patch cmd space before patch body
 	 *        |<-WMT_CMD: 5Bytes->|<-patch body: X Bytes (X=patchSize)----->|
 	 */
@@ -2109,8 +2122,9 @@ static INT32 mtk_wcn_soc_patch_dwn(UINT32 index)
 		/* iRet = (*kal_stp_rx)(evtBuf, sizeof(WMT_PATCH_EVT), &u4Res); */
 		iRet = wmt_core_rx(evtBuf, sizeof(WMT_PATCH_EVT), &u4Res);
 		if (iRet || (u4Res != sizeof(WMT_PATCH_EVT))) {
-			WMT_ERR_FUNC("wmt_core: read WMT_PATCH_EVT length(%d, %d) fail(%d)\n", sizeof(WMT_PATCH_EVT),
-				     u4Res, iRet);
+			WMT_ERR_FUNC("patch %u fragment %u/%u: reply length %u, expected %zu (%d)\n",
+				     index + 1, fragSeq + 1, fragNum, u4Res,
+				     sizeof(WMT_PATCH_EVT), iRet);
 			iRet -= 1;
 			break;
 		}

@@ -12,11 +12,11 @@ config WLAN_VENDOR_MEDIATEK
 
 if WLAN_VENDOR_MEDIATEK
 config MT6580_WLAN
-	bool "MT6580 integrated AHB wireless LAN"
+	bool "MediaTek MT6572/MT6580 integrated AHB wireless LAN"
 	depends on ARCH_MEDIATEK && CFG80211 && MT6580_CONSYS
 	select CFG80211_WEXT
 	help
-	  MediaTek's integrated MT6580 WLAN with the original firmware protocol
+	  MediaTek's integrated MT6572/MT6580 WLAN with the original firmware protocol
 	  and AHB programmed I/O transport. Requires the MT6580 CONSYS/WMT core.
 
 source "drivers/net/wireless/mediatek/mt7601u/Kconfig"

@@ -1139,6 +1139,14 @@ static const struct scp_domain_data scp_domain_data_mt6572[] = {
 		.sram_pdn_ack_bits = BIT(12),
 		.clk_id = { CLK_MFG },
 	},
+	[MT6572_POWER_DOMAIN_CONN] = {
+		.name = "conn",
+		.sta_mask = PWR_STATUS_CONN,
+		.ctl_offs = SPM_CONN_PWR_CON,
+		.bus_prot_mask = BIT(4) | BIT(0),
+		.clk_id = { CLK_NONE },
+		.caps = MTK_SCPD_ACTIVE_WAKEUP | MTK_SCPD_KEEP_BOOT_STATE,
+	},
 };
 
 static const struct scp_soc_data mt6572_data = {
@@ -1148,6 +1156,7 @@ static const struct scp_soc_data mt6572_data = {
 		.pwr_sta_offs = SPM_PWR_STATUS,
 		.pwr_sta2nd_offs = SPM_PWR_STATUS_2ND,
 	},
+	.bus_prot_reg_update = true,
 };
 
 static const struct scp_soc_data mt6580_data = {

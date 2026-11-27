@@ -699,6 +699,7 @@
 #include "gl_os.h"
 #include "gl_wext.h"
 #include "precomp.h"
+#include <linux/property.h>
 #if defined(CONFIG_MTK_TC1_FEATURE)
 #include <tc1_partition.h>
 #endif
@@ -802,11 +803,16 @@ static const struct firmware *wlan_firmware;
 /*----------------------------------------------------------------------------*/
 WLAN_STATUS kalFirmwareOpen(IN P_GLUE_INFO_T prGlueInfo)
 {
+    const char *filename = "WIFI_RAM_CODE_6580";
+    struct device *parent;
     int error;
     if (!prGlueInfo || !prGlueInfo->prDevHandler || wlan_firmware)
         return WLAN_STATUS_FAILURE;
-    error = request_firmware(&wlan_firmware, "WIFI_RAM_CODE_6580",
-                             prGlueInfo->prDevHandler->dev.parent);
+    parent = prGlueInfo->prDevHandler->dev.parent;
+    if (parent && device_property_match_string(parent, "compatible",
+                                               "mediatek,mt6572-wifi") >= 0)
+        filename = "WIFI_RAM_CODE_SOC";
+    error = request_firmware(&wlan_firmware, filename, parent);
     if (error) {
         pr_err("mt6580-wlan: firmware request failed: %d\n", error);
         return WLAN_STATUS_FAILURE;

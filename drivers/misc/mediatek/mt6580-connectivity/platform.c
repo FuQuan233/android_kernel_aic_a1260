@@ -8,8 +8,10 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/mfd/mt6323/registers.h>
 #include <linux/mfd/mt6350/registers.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -39,6 +41,8 @@ struct native_consys {
 	void __iomem *mcu, *top, *gpio, *spm, *emi, *mpu;
 	phys_addr_t emi_base;
 	struct regulator *v18, *v28, *v33_wifi, *v33_bt;
+	struct regmap *pmic;
+	struct clk *conn_clk;
 	struct mutex lock;
 	spinlock_t mpu_lock;
 	struct wakeup_source *work_lock;
@@ -46,7 +50,7 @@ struct native_consys {
 	int bgf_irq;
 	bool on, wifi_ldo, bt_ldo, v28_on, bgf_wake;
 	atomic_t bgf_enabled;
-	u32 chipid;
+	u32 chipid, soc_id;
 	int vcn33_uv;
 	unsigned int efuse_level;
 	int last_error;
@@ -177,12 +181,51 @@ unlock:
  return 0;
 }
 
-static int consys_on(struct native_consys *c)
+static int mt6572_consys_on(struct native_consys *c)
+{
+	int ret;
+	u32 value;
+
+	ret = regmap_update_bits(c->pmic, MT6323_DIGLDO_CON11,
+				 BIT(14) | BIT(1), BIT(14));
+	if (ret)
+		return ret;
+	udelay(150);
+
+	/* Z1 uses the shared RF oscillator, with VCN28 in software mode. */
+	ret = regmap_clear_bits(c->pmic, MT6323_ANALDO_CON19, BIT(14));
+	if (ret)
+		goto disable_18;
+	ret = clk_prepare_enable(c->conn_clk);
+	if (ret)
+		goto disable_18;
+	ret = pm_runtime_resume_and_get(c->dev);
+	if (ret < 0)
+		goto disable_clk;
+
+	udelay(10);
+	ret = readl_poll_timeout(c->mcu + 8, value, value == c->soc_id,
+				 20000, 200000);
+	if (ret) {
+		dev_err(c->dev, "CONSYS chip ID %#x, expected %#x\n", value, c->soc_id);
+		pm_runtime_put_sync_suspend(c->dev);
+		goto disable_clk;
+	}
+	c->chipid = value;
+	msleep(5);
+	return 0;
+
+disable_clk:
+	clk_disable_unprepare(c->conn_clk);
+disable_18:
+	regmap_clear_bits(c->pmic, MT6323_DIGLDO_CON11, BIT(14));
+	return ret;
+}
+
+static int mt6580_consys_on(struct native_consys *c)
 {
 	u32 value;
 	int error;
-	if (c->on)
-		return 0;
 	error = mt6580_connsys_mcu_reset(true);
 	if (error)
 		return error;
@@ -222,6 +265,86 @@ disable_18:
 	return error;
 }
 
+static int consys_on(struct native_consys *c)
+{
+	int ret;
+
+	if (c->on)
+		return 0;
+	if (c->soc_id == 0x6580)
+		return mt6580_consys_on(c);
+	ret = mt6572_consys_on(c);
+	if (!ret) {
+		c->on = true;
+		c->power_ons++;
+		dev_info(c->dev, "CONSYS MCU started: chip=%x EMI=%pa\n",
+			 c->chipid, &c->emi_base);
+	}
+	return ret;
+}
+
+static int mt6572_paldo_ctrl(struct native_consys *c, ENUM_PALDO_TYPE type,
+			    bool enable)
+{
+	unsigned int reg, mask, cid;
+	bool *state;
+	int ret;
+
+	switch (type) {
+	case WIFI_PALDO:
+		reg = MT6323_ANALDO_CON17;
+		mask = BIT(14) | BIT(12);
+		state = &c->wifi_ldo;
+		break;
+	case BT_PALDO:
+		reg = MT6323_ANALDO_CON16;
+		mask = BIT(7) | BIT(5);
+		state = &c->bt_ldo;
+		break;
+	case GPS_PALDO:
+	case FM_PALDO:
+	case EFUSE_PALDO:
+		reg = MT6323_ANALDO_CON19;
+		mask = BIT(12);
+		state = &c->v28_on;
+		break;
+	case PMIC_CHIPID_PALDO:
+		ret = regmap_read(c->pmic, MT6323_CID, &cid);
+		return ret ? ret : cid;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	if (*state == enable)
+		return 0;
+	/* Both radio rails share VCN33 VOSEL. The stock MT6323 uses 3.3 V. */
+	if (enable && (type == WIFI_PALDO || type == BT_PALDO)) {
+		ret = regmap_clear_bits(c->pmic, MT6323_ANALDO_CON16, GENMASK(3, 2));
+		if (ret)
+			return ret;
+	}
+	ret = regmap_update_bits(c->pmic, reg, mask, enable ? mask : 0);
+	if (!ret)
+		*state = enable;
+	return ret;
+}
+
+static int mt6572_consys_disable_rails(struct native_consys *c)
+{
+	int ret, error;
+
+	clk_disable_unprepare(c->conn_clk);
+	error = mt6572_paldo_ctrl(c, WIFI_PALDO, false);
+	ret = mt6572_paldo_ctrl(c, BT_PALDO, false);
+	if (!error)
+		error = ret;
+	ret = mt6572_paldo_ctrl(c, FM_PALDO, false);
+	if (!error)
+		error = ret;
+	ret = regmap_clear_bits(c->pmic, MT6323_DIGLDO_CON11, BIT(14));
+	return error ? error : ret;
+}
+
 static int consys_off(struct native_consys *c)
 {
 	int error, result;
@@ -236,6 +359,12 @@ static int consys_off(struct native_consys *c)
         return error;
     }
 	error = 0;
+	if (c->soc_id == 0x6572) {
+		error = mt6572_consys_disable_rails(c);
+		c->on = false;
+		c->power_offs++;
+		return error;
+	}
 	result = switch_ldo(c->v33_wifi, &c->wifi_ldo, false);
 	if (result && !error) error = result;
 	result = switch_ldo(c->v33_bt, &c->bt_ldo, false);
@@ -273,7 +402,12 @@ INT32 wmt_plat_soc_paldo_ctrl(ENUM_PALDO_TYPE type, ENUM_PALDO_OP operation)
 	if (!c)
 		return -ENODEV;
 	mutex_lock(&c->lock);
-	if (type == PMIC_CHIPID_PALDO) {
+	if (c->soc_id == 0x6572) {
+		if (type == PMIC_CHIPID_PALDO || operation == PALDO_ON || operation == PALDO_OFF)
+			result = mt6572_paldo_ctrl(c, type, enable);
+		else
+			result = -EINVAL;
+	} else if (type == PMIC_CHIPID_PALDO) {
 		struct regmap *map = regulator_get_regmap(c->v18);
 		unsigned int cid;
 		result = IS_ERR_OR_NULL(map) ? (map ? PTR_ERR(map) : -ENODEV) : regmap_read(map, MT6350_CID, &cid);
@@ -382,7 +516,12 @@ UINT8 *wmt_plat_get_emi_virt_add(UINT32 offset)
 	return (UINT8 __force *)(con->emi + offset);
 }
 P_CONSYS_EMI_ADDR_INFO wmt_plat_get_emi_phy_add(void) { return con ? &emi_info : NULL; }
-UINT32 wmt_plat_get_soc_chipid(void) { return 0x6580; } /* Platform type, not a fabricated MCU read. */
+UINT32 wmt_plat_get_soc_chipid(void)
+{
+	if (con)
+		return con->soc_id;
+	return of_machine_is_compatible("mediatek,mt6572") ? 0x6572 : 0x6580;
+}
 UINT32 wmt_plat_read_cpupcr(void) { return con && con->on ? readl(con->mcu + 0x160) : 0; }
 UINT32 wmt_plat_read_dmaregs(UINT32 index) { return 0; } /* No APDMA is used by this PIO transport. */
 INT32 wmt_plat_gpio_ctrl(ENUM_PIN_ID pin, ENUM_PIN_STATE state) { return -EOPNOTSUPP; }
@@ -408,7 +547,7 @@ int mt_combo_plt_exit_deep_idle(COMBO_IF source)
 int mtk_wcn_wmt_chipid_query(void)
 {
  /* Legacy query is the selected platform, including before its MCU boots. */
- return con ? 0x6580 : -ENODEV;
+ return con ? con->soc_id : -ENODEV;
 }
 UINT32 wmt_plat_jtag_flag_ctrl(UINT32 enable) { return -EOPNOTSUPP; }
 VOID wmt_plat_BGF_irq_dump_status(void) { if (con) dev_info(con->dev, "BGF irq=%d enabled=%u\n", con->bgf_irq, atomic_read(&con->bgf_enabled)); }
@@ -440,6 +579,11 @@ INT32 wmt_plat_get_tdm_antsel_index(void) { return -EOPNOTSUPP; }
 static ssize_t state_show(struct device *dev, struct device_attribute *attr, char *buffer)
 {
 	struct native_consys *c = dev_get_drvdata(dev);
+	if (!c->mpu)
+		return sysfs_emit(buffer, "on=%u chipid=%04x power_ons=%llu power_offs=%llu error=%d wifi_ldo=%u bt_ldo=%u bgf_enabled=%u vcn28=%u\n",
+				  c->on, c->chipid, c->power_ons, c->power_offs,
+				  c->last_error, c->wifi_ldo, c->bt_ldo,
+				  atomic_read(&c->bgf_enabled), c->v28_on);
 	return sysfs_emit(buffer, "on=%u chipid=%04x power_ons=%llu power_offs=%llu error=%d wifi_ldo=%u bt_ldo=%u bgf_enabled=%u vcn28=%u efuse_level=%u vcn33_uv=%d mpu5=%08x mpu45=%08x mpu6=%08x mpu67=%08x violation=%08x/%08x\n",
 		c->on, c->chipid, c->power_ons, c->power_offs, c->last_error, c->wifi_ldo, c->bt_ldo, atomic_read(&c->bgf_enabled), c->v28_on, c->efuse_level, c->vcn33_uv,
         readl(c->mpu + EMI_REGION5), readl(c->mpu + EMI_PERMISSIONS45),
@@ -455,6 +599,29 @@ static void __iomem *map_shared(struct platform_device *pdev, const char *name)
 	return devm_ioremap(&pdev->dev, resource->start, resource_size(resource)) ?: ERR_PTR(-ENOMEM);
 }
 
+static int mt6572_consys_get_resources(struct native_consys *c)
+{
+	struct device *dev = c->dev;
+	struct platform_device *pwrap;
+	struct device_node *node;
+
+	c->conn_clk = devm_clk_get(dev, "conn");
+	if (IS_ERR(c->conn_clk))
+		return dev_err_probe(dev, PTR_ERR(c->conn_clk), "CONSYS clock\n");
+	node = of_parse_phandle(dev->of_node, "mediatek,pmic-wrap", 0);
+	if (!node)
+		return -EINVAL;
+	pwrap = of_find_device_by_node(node);
+	of_node_put(node);
+	if (!pwrap)
+		return -EPROBE_DEFER;
+	c->pmic = dev_get_regmap(&pwrap->dev, NULL);
+	if (c->pmic)
+		device_link_add(dev, &pwrap->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
+	put_device(&pwrap->dev);
+	return c->pmic ? 0 : -EPROBE_DEFER;
+}
+
 static int consys_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -463,22 +630,36 @@ static int consys_probe(struct platform_device *pdev)
 	struct reserved_mem *reserved;
 	struct clk *btif;
 	void __iomem *base;
+	bool mt6572 = of_device_is_compatible(dev->of_node, "mediatek,mt6572-consys");
 	int error, btif_irq;
 	if (con) return -EBUSY;
 	if (!dev->pm_domain) return -EPROBE_DEFER;
     /* genpd may inherit an already-on boot domain and skip power_on. Stop
      * any retained MCU before taking ownership of/clearing its shared EMI. */
-    error = mt6580_connsys_mcu_reset(true);
-    if (error) return dev_err_probe(dev, error, "hold CONSYS MCU reset\n");
+	if (!mt6572) {
+		error = mt6580_connsys_mcu_reset(true);
+		if (error)
+			return dev_err_probe(dev, error, "hold CONSYS MCU reset\n");
+	}
 	c = devm_kzalloc(dev, sizeof(*c), GFP_KERNEL);
 	if (!c) return -ENOMEM;
 	c->dev = dev; mutex_init(&c->lock); spin_lock_init(&c->mpu_lock);
+	c->soc_id = mt6572 ? 0x6572 : 0x6580;
  c->bgf_callback = READ_ONCE(registered_bgf_callback);
-	c->mcu = map_shared(pdev, "mcu"); c->top = map_shared(pdev, "top");
+	c->mcu = map_shared(pdev, "mcu");
+	base = map_shared(pdev, "btif");
+	if (IS_ERR(c->mcu) || IS_ERR(base))
+		return -EINVAL;
+	if (mt6572) {
+		error = mt6572_consys_get_resources(c);
+		if (error)
+			return error;
+		goto map_emi;
+	}
+	c->top = map_shared(pdev, "top");
 	c->gpio = map_shared(pdev, "gpio"); c->spm = map_shared(pdev, "spm");
     c->mpu = map_shared(pdev, "emi-mpu");
-	base = map_shared(pdev, "btif");
-	if (IS_ERR(c->mcu) || IS_ERR(c->top) || IS_ERR(c->gpio) || IS_ERR(c->spm) || IS_ERR(c->mpu) || IS_ERR(base)) return -EINVAL;
+	if (IS_ERR(c->top) || IS_ERR(c->gpio) || IS_ERR(c->spm) || IS_ERR(c->mpu)) return -EINVAL;
 	if (!of_property_read_bool(dev->of_node, "mediatek,clkbuf-hardware-controlled") ||
 	    (readl(c->spm + 0x620) & GENMASK(9, 8)))
 		return dev_err_probe(dev, -EINVAL, "CONNSRC clock buffer ownership is not the qualified board HW mode\n");
@@ -488,14 +669,20 @@ static int consys_probe(struct platform_device *pdev)
 	if (IS_ERR(c->v28)) return dev_err_probe(dev, PTR_ERR(c->v28), "vcn28\n");
 	if (IS_ERR(c->v33_wifi)) return dev_err_probe(dev, PTR_ERR(c->v33_wifi), "vcn33-wifi\n");
 	if (IS_ERR(c->v33_bt)) return dev_err_probe(dev, PTR_ERR(c->v33_bt), "vcn33-bt\n");
+map_emi:
 	memory = of_parse_phandle(dev->of_node, "memory-region", 0);
 	reserved = memory ? of_reserved_mem_lookup(memory) : NULL;
 	of_node_put(memory);
 	if (!reserved || reserved->size < DUMP_OFFSET + DUMP_SIZE || (reserved->base & (SZ_1M - 1)))
 		return -EINVAL;
 	c->emi_base = reserved->base;
-    error = configure_emi_mpu(c);
-    if (error) return error;
+	if (mt6572 && reserved->base != 0x80000000)
+		return -EINVAL;
+	if (!mt6572) {
+		error = configure_emi_mpu(c);
+		if (error)
+			return error;
+	}
 	c->emi = devm_ioremap(dev, reserved->base + DUMP_OFFSET, DUMP_SIZE);
 	if (!c->emi) return -ENOMEM;
 	memset_io(c->emi, 0, DUMP_SIZE);
@@ -560,7 +747,11 @@ static int consys_resume(struct device *dev)
  return error;
 }
 static DEFINE_SIMPLE_DEV_PM_OPS(consys_pm_ops, consys_suspend, consys_resume);
-static const struct of_device_id consys_match[] = { { .compatible = "mediatek,mt6580-consys" }, {} };
+static const struct of_device_id consys_match[] = {
+	{ .compatible = "mediatek,mt6572-consys" },
+	{ .compatible = "mediatek,mt6580-consys" },
+	{}
+};
 static struct platform_driver consys_driver = {
 	.probe = consys_probe,
 	.remove = consys_remove,

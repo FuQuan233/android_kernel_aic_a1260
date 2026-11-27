@@ -106,6 +106,7 @@
 #include <linux/types.h>
 #include <linux/module.h>
 #include <linux/fs.h>
+#include <linux/property.h>
 #include <linux/unaligned.h>
 
 #if LINUX_VERSION_CODE > KERNEL_VERSION(2, 6, 12)
@@ -425,13 +426,17 @@ static bool mt6580_nvram_ready;
 BOOLEAN kalCfgDataRead16(IN P_GLUE_INFO_T prGlueInfo, IN UINT_32 u4Offset, OUT PUINT_16 pu2Data)
 {
     const struct firmware *firmware;
+    struct device *dev;
+    const char *filename;
     int error = 0;
     if (!prGlueInfo || !pu2Data || u4Offset > sizeof(mt6580_nvram) - sizeof(*pu2Data))
         return FALSE;
     mutex_lock(&mt6580_nvram_lock);
     if (!mt6580_nvram_ready) {
-        error = request_firmware(&firmware, "mt6580-wifi-nvram.bin",
-                                 prGlueInfo->prDevHandler->dev.parent);
+        dev = prGlueInfo->prDevHandler->dev.parent;
+        filename = device_is_compatible(dev, "mediatek,mt6572-wifi") ?
+                   "mt6572-wifi-nvram.bin" : "mt6580-wifi-nvram.bin";
+        error = request_firmware(&firmware, filename, dev);
         if (!error) {
             if (firmware->size != sizeof(mt6580_nvram) ||
                 (!get_unaligned_le16(firmware->data) || get_unaligned_le16(firmware->data) == 0xffff)) error = -EINVAL;

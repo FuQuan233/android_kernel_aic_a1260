@@ -11,6 +11,7 @@
 #include <linux/jiffies.h>
 #include <linux/kfifo.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include "include/mtk_btif_exp.h"
@@ -40,6 +41,7 @@ struct native_btif {
 	struct work_struct work;
 	MTK_WCN_BTIF_RX_CB callback;
 	bool opened, closing, idle, clock_on;
+	bool byte_fifo;
 	u32 saved_ier;
 	u64 gates, restores, busy, idle_timeouts, io_restores, wake_signals;
 	int last_error;
@@ -183,7 +185,7 @@ static irqreturn_t btif_interrupt(int irq, void *data)
          * independently of the software receive FIFO's overflow counter. */
         line_status = btif_line_status(b);
         if (!(line_status & BIT(0))) break;
-        bytes[count++] = readl(b->base + DATA);
+        bytes[count++] = b->byte_fifo ? readb(b->base + DATA) : readl(b->base + DATA);
     }
 	if (count) {
 		unsigned int copied = kfifo_in_spinlocked(&b->rx, bytes, count, &b->rx_lock);
@@ -206,6 +208,7 @@ int mt6580_btif_init(struct device *dev, void __iomem *base, struct clk *clock, 
 	if (!b)
 		return -ENOMEM;
 	b->dev = dev; b->base = base; b->clock = clock; b->irq = irq;
+	b->byte_fifo = of_device_is_compatible(dev->of_node, "mediatek,mt6572-consys");
 	mutex_init(&b->lock); spin_lock_init(&b->rx_lock);
 	INIT_WORK(&b->work, btif_receive);
 	error = kfifo_alloc(&b->rx, 16384, GFP_KERNEL);
@@ -332,12 +335,24 @@ int mtk_wcn_btif_write(unsigned long id, const unsigned char *bytes, unsigned in
 		if (!room) {
 			if (time_after(jiffies, deadline))
 				break;
-			usleep_range(5, 20);
+			if (b->byte_fifo)
+				udelay(2);
+			else
+				usleep_range(5, 20);
 			continue;
 		}
 		room = min(room, length - done);
-		while (room--)
-			writel(bytes[done++], b->base + DATA);
+		if (b->byte_fifo) {
+			/* MT6572's BSP completes each byte write to THR. */
+			while (room--) {
+				writeb(bytes[done++], b->base + DATA);
+				mb();
+				udelay(2);
+			}
+		} else {
+			while (room--)
+				writel(bytes[done++], b->base + DATA);
+		}
 	}
 	mutex_unlock(&b->lock);
 	if (!done) {

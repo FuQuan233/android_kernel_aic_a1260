@@ -95,6 +95,7 @@
 *                    E X T E R N A L   R E F E R E N C E S
 ********************************************************************************
 */
+#include <linux/of.h>
 #include "precomp.h"
 
 /*******************************************************************************
@@ -1005,7 +1006,11 @@ VOID rlmDomainSendCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid)
 
 	cnmMemFree(prAdapter, prCmd);
 
-	rlmDomainPassiveScanSendCmd(prAdapter, fgIsOid);
+	/* MT6572 treats this second command as a new operating domain.
+	 * Its firmware ABI reserves the passive-table selector field.
+	 */
+	if (!of_machine_is_compatible("mediatek,mt6572"))
+		rlmDomainPassiveScanSendCmd(prAdapter, fgIsOid);
 }
 
 VOID rlmDomainPassiveScanSendCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid)

@@ -12,5 +12,7 @@
 #define CLK_TOP_PWM		64
 #define CLK_TOP_USB		68
 #define CLK_TOP_MSDC0		71
+#define CLK_TOP_BTIF		72
+#define CLK_TOP_CONNSYS		73
 
 #endif

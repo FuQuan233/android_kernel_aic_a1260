@@ -75,7 +75,7 @@
 		 * For an appended DTB, build with TEXT_OFFSET=0x00108000
 		 * to keep decompression clear of the low firmware window.
 		 */
-		firmware@80000000 {
+		conn_memory: firmware@80000000 {
 			reg = <0x80000000 0x00100000>;
 			no-map;
 		};
@@ -107,7 +107,7 @@
 };
 
 &soc {
-	pwrap@1000f000 {
+	pwrap: pwrap@1000f000 {
 		compatible = "mediatek,mt6572-pwrap";
 		reg = <0x1000f000 0x1000>;
 		reg-names = "pwrap";
@@ -133,6 +133,26 @@
 				};
 			};
 		};
+	};
+
+	connectivity@18070000 {
+		compatible = "mediatek,mt6572-consys";
+		reg = <0x18070000 0x200>, <0x1100e000 0x100>;
+		reg-names = "mcu", "btif";
+		interrupts = <GIC_SPI 122 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 52 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "bgf", "btif";
+		clocks = <&topckgen CLK_TOP_BTIF>, <&topckgen CLK_TOP_CONNSYS>;
+		clock-names = "btif", "conn";
+		power-domains = <&scpsys MT6572_POWER_DOMAIN_CONN>;
+		memory-region = <&conn_memory>;
+		mediatek,pmic-wrap = <&pwrap>;
+	};
+
+	wifi@180f0000 {
+		compatible = "mediatek,mt6572-wifi", "mediatek,WIFI";
+		reg = <0x180f0000 0x5c>;
+		interrupts = <GIC_SPI 123 IRQ_TYPE_LEVEL_LOW>;
 	};
 
 	lcdif_reset: reset-controller@14012010 {
