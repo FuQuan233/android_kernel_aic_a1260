@@ -296,49 +296,6 @@
 	card@0 {
 		compatible = "mmc-card";
 		reg = <0>;
-
-		/*
-		 * LK's MBR starts at 0x007e0000. Use physical offsets and
-		 * keep its partition numbering for the stock layout.
-		 */
-		partitions {
-			compatible = "fixed-partitions";
-			#address-cells = <1>;
-			#size-cells = <1>;
-
-			partition@860000 {
-				label = "ebr1";
-				reg = <0x00860000 0x00080000>;
-				read-only;
-			};
-
-			partition@10e0000 {
-				label = "protect1";
-				reg = <0x010e0000 0x00a00000>;
-				read-only;
-			};
-
-			partition@1ae0000 {
-				label = "protect2";
-				reg = <0x01ae0000 0x00a00000>;
-				read-only;
-			};
-
-			partition@3f20000 {
-				label = "system";
-				reg = <0x03f20000 0x38400000>;
-			};
-
-			partition@3c320000 {
-				label = "cache";
-				reg = <0x3c320000 0x0e200000>;
-			};
-
-			partition@4a520000 {
-				label = "userdata";
-				reg = <0x4a520000 0x9d5e0000>;
-			};
-		};
 	};
 };
 
