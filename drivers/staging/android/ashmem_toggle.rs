@@ -4,7 +4,7 @@
 
 //! Provides knobs for Rust ashmem.
 
-use crate::{ashmem_range, IGNORE_UNSET_PROT_EXEC, IGNORE_UNSET_PROT_READ};
+use crate::{ashmem_range, has_cap_sys_admin, IGNORE_UNSET_PROT_EXEC, IGNORE_UNSET_PROT_READ};
 use core::{marker::PhantomData, sync::atomic::Ordering};
 use kernel::{
     c_str,
@@ -60,6 +60,10 @@ impl<T: AshmemToggle> MiscDevice for AshmemToggleMisc<T> {
         Ok(2)
     }
     fn write_iter(_kiocb: Kiocb<'_, Self::Ptr>, iov: &mut IovIterSource<'_>) -> Result<usize> {
+        // Android's ueventd permission rule also matches these control devices.
+        if !has_cap_sys_admin() {
+            return Err(EPERM);
+        }
         let mut data = [0; 16];
         let len = iov.copy_from_iter(&mut data[..15]);
         data[len] = 0;
