@@ -3143,14 +3143,17 @@ static int msdc_drv_probe(struct platform_device *pdev)
 			      host->dev_comp->mt6572_timing) &&
 		of_property_read_bool(pdev->dev.of_node, "mediatek,firmware-pins");
 	if (host->firmware_pins) {
+		bool high_speed = mmc->caps & MMC_CAP_MMC_HIGHSPEED;
+		unsigned int max_freq = high_speed ? 52000000 : 26000000;
+
 		if (!(mmc->caps & MMC_CAP_NONREMOVABLE) ||
 		    (mmc->caps2 & (MMC_CAP2_NO_SD | MMC_CAP2_NO_SDIO)) !=
 			(MMC_CAP2_NO_SD | MMC_CAP2_NO_SDIO) ||
-		    mmc->f_max > 26000000 ||
-		    (mmc->caps & (MMC_CAP_UHS | MMC_CAP_MMC_HIGHSPEED)) ||
-		    (mmc->caps2 & (MMC_CAP2_HS200 | MMC_CAP2_HS400)))
+		    (high_speed && !host->dev_comp->mt6572_timing) ||
+		    mmc->f_max > max_freq || (mmc->caps & (MMC_CAP_UHS | MMC_CAP_DDR)) ||
+		    (mmc->caps2 & (MMC_CAP2_HS200 | MMC_CAP2_HS400 | MMC_CAP2_HS400_ES)))
 			return dev_err_probe(&pdev->dev, -EINVAL,
-				"Firmware pads require non-removable legacy eMMC <=26 MHz\n");
+				"Unsupported eMMC mode with firmware pads\n");
 		dev_info(&pdev->dev, "Retaining firmware eMMC pads and supply voltage\n");
 		goto pins_ready;
 	}

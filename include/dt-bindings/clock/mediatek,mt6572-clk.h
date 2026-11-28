@@ -15,4 +15,7 @@
 #define CLK_TOP_BTIF		72
 #define CLK_TOP_CONNSYS		73
 
+/* Additional output for assigning the MSDC0 mux parent. */
+#define CLK_TOP_UNIVPLL_D6	74
+
 #endif

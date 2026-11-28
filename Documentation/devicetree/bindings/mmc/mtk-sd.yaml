@@ -181,9 +181,9 @@ properties:
   mediatek,firmware-pins:
     $ref: /schemas/types.yaml#/definitions/flag
     description:
-      Retain bootloader pad mux and supply voltage on MT6572 and MT6580 while pinctrl
-      support is pending. Only non-removable legacy eMMC up to 26 MHz is
-      supported. No signal voltage switching or high speed modes are allowed.
+      Retain bootloader pad mux and supply voltage on MT6572 and MT6580.
+      Supports non-removable legacy eMMC up to 26 MHz and MT6572 eMMC High
+      Speed SDR up to 52 MHz. Signal voltage switching is unavailable.
 
   resets:
     maxItems: 1
@@ -202,7 +202,7 @@ required:
 allOf:
   - $ref: mmc-controller.yaml#
   - if:
-      required: [mediatek,firmware-pins]
+      required: ['mediatek,firmware-pins']
     then:
       properties:
         compatible:
@@ -210,14 +210,29 @@ allOf:
             - mediatek,mt6572-mmc
             - mediatek,mt6580-mmc
         non-removable: true
-        max-frequency:
-          maximum: 26000000
-        cap-mmc-highspeed: false
+        mmc-ddr-3_3v: false
+        mmc-ddr-1_8v: false
+        mmc-ddr-1_2v: false
         mmc-hs200-1_8v: false
         mmc-hs200-1_2v: false
         mmc-hs400-1_8v: false
         mmc-hs400-1_2v: false
+        mmc-hs400-enhanced-strobe: false
       required: [non-removable, max-frequency, no-sd, no-sdio]
+      if:
+        properties:
+          compatible:
+            const: mediatek,mt6572-mmc
+        required: [cap-mmc-highspeed]
+      then:
+        properties:
+          max-frequency:
+            maximum: 52000000
+      else:
+        properties:
+          max-frequency:
+            maximum: 26000000
+          cap-mmc-highspeed: false
     else:
       required: [pinctrl-names, pinctrl-0, pinctrl-1]
       if:

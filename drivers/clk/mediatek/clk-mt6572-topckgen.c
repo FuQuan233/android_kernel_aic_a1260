@@ -70,7 +70,7 @@ static int mt6572_topckgen_probe(struct platform_device *pdev)
 	if (IS_ERR(base))
 		return PTR_ERR(base);
 
-	clks = mtk_devm_alloc_clk_data(dev, CLK_TOP_CONNSYS + 1);
+	clks = mtk_devm_alloc_clk_data(dev, CLK_TOP_UNIVPLL_D6 + 1);
 	if (!clks)
 		return -ENOMEM;
 
@@ -90,10 +90,12 @@ static int mt6572_topckgen_probe(struct platform_device *pdev)
 			return PTR_ERR(ref);
 	}
 
-	msdc0_parents[1].hw = devm_clk_hw_register_fixed_factor_fwname(
+	ref = devm_clk_hw_register_fixed_factor_fwname(
 		dev, dev->of_node, "mt6572_univpll_d6", "univpll", 0, 1, 6);
-	if (IS_ERR(msdc0_parents[1].hw))
-		return PTR_ERR(msdc0_parents[1].hw);
+	if (IS_ERR(ref))
+		return PTR_ERR(ref);
+	msdc0_parents[1].hw = ref;
+	clks->hws[CLK_TOP_UNIVPLL_D6] = ref;
 
 	if (of_property_match_string(dev->of_node, "clock-names", "axi") >= 0) {
 		ref = devm_clk_hw_register_fixed_factor_fwname(dev, dev->of_node,

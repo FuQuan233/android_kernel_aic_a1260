@@ -276,11 +276,13 @@
 };
 
 &mmc0 {
+	/* UNIVPLL / 6 supplies 208 MHz for the 52 MHz MSDC divider. */
 	assigned-clocks = <&topckgen CLK_TOP_MSDC0_SEL>;
-	assigned-clock-parents = <&uart_clk>;
+	assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D6>;
 	vmmc-supply = <&vemc>;
 	bus-width = <8>;
-	max-frequency = <26000000>;
+	max-frequency = <52000000>;
+	cap-mmc-highspeed;
 	mediatek,firmware-pins;
 	non-removable;
 	no-sd;
