@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -8,7 +10,25 @@ struct a1260_audio {
 	struct snd_soc_card card;
 	struct snd_soc_dai_link link;
 	struct snd_soc_dai_link_component cpu, platform, codec;
+	struct gpio_desc *speaker_enable;
 };
+
+static int speaker_event(struct snd_soc_dapm_widget *w,
+			 struct snd_kcontrol *control, int event)
+{
+	struct a1260_audio *priv = snd_soc_card_get_drvdata(snd_soc_dapm_to_card(w->dapm));
+	bool on = SND_SOC_DAPM_EVENT_ON(event);
+	int ret;
+
+	if (!priv->speaker_enable)
+		return 0;
+	ret = gpiod_set_value_cansleep(priv->speaker_enable, on);
+	if (ret)
+		return ret;
+	if (on)
+		msleep(10);
+	return 0;
+}
 
 static const struct snd_kcontrol_new a1260_controls[] = {
 	SOC_DAPM_PIN_SWITCH("Speaker"),
@@ -16,7 +36,7 @@ static const struct snd_kcontrol_new a1260_controls[] = {
 };
 
 static const struct snd_soc_dapm_widget a1260_widgets[] = {
-	SND_SOC_DAPM_SPK("Speaker", NULL),
+	SND_SOC_DAPM_SPK("Speaker", speaker_event),
 	SND_SOC_DAPM_HP("Headphone", NULL),
 	SND_SOC_DAPM_MIC("Main Mic", NULL),
 	SND_SOC_DAPM_MIC("Headset Mic", NULL),
@@ -28,6 +48,12 @@ static const struct snd_soc_dapm_route a1260_routes[] = {
 	{ "Headphone", NULL, "HPR" },
 	{ "AIN1", NULL, "Main Mic" },
 	{ "AIN2", NULL, "Headset Mic" },
+};
+
+static const struct snd_soc_dapm_route z1_routes[] = {
+	{ "Speaker", NULL, "HPL" },
+	{ "Speaker", NULL, "HPR" },
+	{ "AIN1", NULL, "Main Mic" },
 };
 
 static int a1260_link_init(struct snd_soc_pcm_runtime *rtd)
@@ -48,11 +74,17 @@ static int a1260_audio_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct a1260_audio *priv;
+	bool is_z1 = of_device_is_compatible(dev->of_node, "jiabo,z1-audio");
 	int ret;
 
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
 		return -ENOMEM;
+	if (is_z1) {
+		priv->speaker_enable = devm_gpiod_get(dev, "speaker-enable", GPIOD_OUT_LOW);
+		if (IS_ERR(priv->speaker_enable))
+			return dev_err_probe(dev, PTR_ERR(priv->speaker_enable), "speaker enable GPIO\n");
+	}
 	priv->cpu.of_node = of_parse_phandle(dev->of_node, "mediatek,platform", 0);
 	if (!priv->cpu.of_node)
 		return -EINVAL;
@@ -69,25 +101,30 @@ static int a1260_audio_probe(struct platform_device *pdev)
 		return ret;
 	priv->codec.dai_name = "mt6350-hifi";
 	priv->link = (struct snd_soc_dai_link) {
-		.name = "MT6580 ADDA",
-		.stream_name = "MT6580 PCM",
+		.name = is_z1 ? "MT6572 ADDA" : "MT6580 ADDA",
+		.stream_name = is_z1 ? "MT6572 PCM" : "MT6580 PCM",
 		.cpus = &priv->cpu, .num_cpus = 1,
 		.platforms = &priv->platform, .num_platforms = 1,
 		.codecs = &priv->codec, .num_codecs = 1,
 		.init = a1260_link_init,
 	};
 	priv->card = (struct snd_soc_card) {
-		.name = "mt6580-a1260", .owner = THIS_MODULE, .dev = dev,
+		.name = is_z1 ? "mt6572-z1" : "mt6580-a1260",
+		.owner = THIS_MODULE, .dev = dev,
 		.dai_link = &priv->link, .num_links = 1,
 		.controls = a1260_controls, .num_controls = ARRAY_SIZE(a1260_controls),
 		.dapm_widgets = a1260_widgets, .num_dapm_widgets = ARRAY_SIZE(a1260_widgets),
-		.dapm_routes = a1260_routes, .num_dapm_routes = ARRAY_SIZE(a1260_routes),
+		.dapm_routes = is_z1 ? z1_routes : a1260_routes,
+		.num_dapm_routes = is_z1 ? ARRAY_SIZE(z1_routes) : ARRAY_SIZE(a1260_routes),
+		.fully_routed = is_z1,
 	};
+	snd_soc_card_set_drvdata(&priv->card, priv);
 	return devm_snd_soc_register_card(dev, &priv->card);
 }
 
 static const struct of_device_id a1260_audio_match[] = {
 	{ .compatible = "aic,a1260-audio" },
+	{ .compatible = "jiabo,z1-audio" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, a1260_audio_match);
@@ -98,4 +135,4 @@ static struct platform_driver a1260_audio_driver = {
 };
 module_platform_driver(a1260_audio_driver);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("AIC A1260 MT6580/MT6350 audio card");
+MODULE_DESCRIPTION("AIC A1260 and Jiabo Z1 internal ADDA sound cards");

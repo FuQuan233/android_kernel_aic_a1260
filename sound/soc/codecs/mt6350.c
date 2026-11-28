@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * MT6350 analogue codec and PMIC audio interface.
+ * MT6323/MT6350 analogue codec and PMIC audio interface.
  *
  * Power sequences follow the MT6580 BSP and the A1260 shipping kernel.
  * The AFE owns the AP-side interface; this driver owns only PMIC registers.
@@ -8,6 +8,7 @@
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/mfd/mt6397/core.h>
+#include <linux/mfd/mt6323/registers.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -72,6 +73,7 @@ struct mt6350_priv {
 	bool clock_on;
 	bool dac_on;
 	bool adc_on;
+	bool is_mt6323;
 };
 
 struct mt6350_step {
@@ -162,26 +164,45 @@ static int mt6350_dl_codes(unsigned int rate, unsigned int *newif,
 	return -EINVAL;
 }
 
+static int mt6350_reference_enable(struct mt6350_priv *priv)
+{
+	if (priv->is_mt6323)
+		return regmap_set_bits(priv->regmap, MT6323_TOP_CKPDN0, BIT(0));
+
+	return clk_prepare_enable(priv->audio_buffer);
+}
+
+static int mt6350_reference_disable(struct mt6350_priv *priv)
+{
+	if (priv->is_mt6323)
+		return regmap_clear_bits(priv->regmap, MT6323_TOP_CKPDN0, BIT(0));
+
+	clk_disable_unprepare(priv->audio_buffer);
+	return 0;
+}
+
 static int mt6350_clock_event(struct snd_soc_dapm_widget *w,
 			      struct snd_kcontrol *kcontrol, int event)
 {
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
 	struct mt6350_priv *priv = snd_soc_component_get_drvdata(component);
-	int ret;
+	int ret, err;
 
 	mutex_lock(&priv->lock);
 	if (event == SND_SOC_DAPM_PRE_PMU) {
-		ret = clk_prepare_enable(priv->audio_buffer);
+		ret = mt6350_reference_enable(priv);
 		if (ret)
 			goto out;
 		ret = mt6350_update(priv, MT6350_CKPDN1_CLR, BIT(8), BIT(8));
 		if (ret)
-			clk_disable_unprepare(priv->audio_buffer);
+			mt6350_reference_disable(priv);
 		else
 			priv->clock_on = true;
 	} else if (priv->clock_on) {
 		ret = mt6350_update(priv, MT6350_CKPDN1_SET, BIT(8), BIT(8));
-		clk_disable_unprepare(priv->audio_buffer);
+		err = mt6350_reference_disable(priv);
+		if (!ret)
+			ret = err;
 		priv->clock_on = false;
 	} else {
 		ret = 0;
@@ -214,9 +235,11 @@ static int mt6350_dac_event(struct snd_soc_dapm_widget *w,
 		ret = mt6350_latch(priv, 0);
 		if (ret)
 			goto out;
-		ret = mt6350_update(priv, MT6350_GPIO_DINV1, BIT(7), BIT(7));
-		if (ret)
-			goto out;
+		if (!priv->is_mt6323) {
+			ret = mt6350_update(priv, MT6350_GPIO_DINV1, BIT(7), BIT(7));
+			if (ret)
+				goto out;
+		}
 		ret = mt6350_update(priv, MT6350_AFE_CON0, BIT(0), BIT(0));
 		if (!ret)
 			priv->dac_on = true;
@@ -570,9 +593,12 @@ static const DECLARE_TLV_DB_RANGE(mt6350_spk_tlv,
 static const DECLARE_TLV_DB_SCALE(mt6350_hp_tlv, -500, 200, 0);
 static const DECLARE_TLV_DB_SCALE(mt6350_capture_tlv, -600, 600, 0);
 
-static const struct snd_kcontrol_new mt6350_controls[] = {
+static const struct snd_kcontrol_new mt6350_speaker_volume[] = {
 	SOC_SINGLE_EXT_TLV("Master Playback Volume", MT6350_VOLUME_SPEAKER,
 		0, 11, 0, mt6350_volume_get, mt6350_volume_put, mt6350_spk_tlv),
+};
+
+static const struct snd_kcontrol_new mt6350_controls[] = {
 	SOC_DOUBLE_EXT_TLV("Headphone Playback Volume", MT6350_VOLUME_HEADPHONE,
 		0, 1, 7, 0, mt6350_volume_get, mt6350_volume_put, mt6350_hp_tlv),
 	SOC_DOUBLE_EXT_TLV("Capture Volume", MT6350_VOLUME_CAPTURE,
@@ -583,6 +609,10 @@ static const struct snd_kcontrol_new mt6350_master_switch =
 	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 0);
 static const struct snd_kcontrol_new mt6350_capture_switch =
 	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 0);
+static const struct snd_kcontrol_new mt6323_master_switch =
+	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 1);
+static const struct snd_kcontrol_new mt6323_capture_switch =
+	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 1);
 
 static const char * const mt6350_mic_sources[] = { "Main Mic", "Headset Mic" };
 static SOC_ENUM_SINGLE_DECL(mt6350_mic_enum, SND_SOC_NOPM, 0, mt6350_mic_sources);
@@ -715,20 +745,27 @@ static int mt6350_component_probe(struct snd_soc_component *component)
 		{ MT6350_AUDTOP_CON5, 0xffff, 0x1114 },
 		{ MT6350_AUDTOP_CON6, 0xffff, 0x37a2 },
 		{ MT6350_AUDTOP_CON6, 0xffff, 0x37e2 },
-		{ MT6350_GPIO_DINV1, BIT(7), BIT(7) },
 	};
-	int ret;
+	int ret, err;
 
 	snd_soc_component_init_regmap(component, priv->regmap);
-	ret = clk_prepare_enable(priv->audio_buffer);
+	if (!priv->is_mt6323) {
+		ret = snd_soc_add_component_controls(component, mt6350_speaker_volume,
+						     ARRAY_SIZE(mt6350_speaker_volume));
+		if (ret)
+			return ret;
+	}
+	ret = mt6350_reference_enable(priv);
 	if (ret)
 		return ret;
 	/* Like the shipping probe, retain the inherited PMIC digital gate.
 	 * Stream DAPM owns its first balanced on/off transaction.
 	 */
 	ret = mt6350_sequence(priv, init, ARRAY_SIZE(init));
-	clk_disable_unprepare(priv->audio_buffer);
-	return ret;
+	if (!ret && !priv->is_mt6323)
+		ret = mt6350_update(priv, MT6350_GPIO_DINV1, BIT(7), BIT(7));
+	err = mt6350_reference_disable(priv);
+	return ret ? ret : err;
 }
 
 static const struct snd_soc_component_driver mt6350_component = {
@@ -745,6 +782,7 @@ static const struct snd_soc_component_driver mt6350_component = {
 static int mt6350_probe(struct platform_device *pdev)
 {
 	struct mt6397_chip *chip = dev_get_drvdata(pdev->dev.parent);
+	const struct snd_soc_component_driver *driver = &mt6350_component;
 	struct mt6350_priv *priv;
 
 	if (!chip || !chip->regmap)
@@ -754,24 +792,47 @@ static int mt6350_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	priv->dev = &pdev->dev;
 	priv->regmap = chip->regmap;
-	priv->audio_buffer = devm_clk_get(&pdev->dev, "audio-buffer");
-	if (IS_ERR(priv->audio_buffer))
-		return dev_err_probe(&pdev->dev, PTR_ERR(priv->audio_buffer),
-				     "cannot get audio reference buffer\n");
+	priv->is_mt6323 = of_device_is_compatible(pdev->dev.of_node,
+						"mediatek,mt6323-codec");
+	if (priv->is_mt6323) {
+		struct snd_soc_component_driver *mt6323;
+		struct snd_soc_dapm_widget *widgets;
+		unsigned int i;
+
+		mt6323 = devm_kmemdup(&pdev->dev, driver, sizeof(*driver), GFP_KERNEL);
+		widgets = devm_kmemdup(&pdev->dev, mt6350_widgets, sizeof(mt6350_widgets), GFP_KERNEL);
+		if (!mt6323 || !widgets)
+			return -ENOMEM;
+
+		/* The standard HAL expects playback and capture unmuted at boot. */
+		for (i = 0; i < ARRAY_SIZE(mt6350_widgets); i++) {
+			if (widgets[i].kcontrol_news == &mt6350_master_switch)
+				widgets[i].kcontrol_news = &mt6323_master_switch;
+			else if (widgets[i].kcontrol_news == &mt6350_capture_switch)
+				widgets[i].kcontrol_news = &mt6323_capture_switch;
+		}
+		mt6323->dapm_widgets = widgets;
+		driver = mt6323;
+	} else {
+		priv->audio_buffer = devm_clk_get(&pdev->dev, "audio-buffer");
+		if (IS_ERR(priv->audio_buffer))
+			return dev_err_probe(&pdev->dev, PTR_ERR(priv->audio_buffer),
+					     "cannot get audio reference buffer\n");
+	}
 	mutex_init(&priv->lock);
 	priv->dl_rate = 48000;
 	priv->ul_rate = 48000;
 	priv->spk_gain = 1; /* 0 dB, without the BSP's high gain ceiling. */
-	priv->hp_gain[0] = 3; /* +1 dB, verified with wired headphones. */
-	priv->hp_gain[1] = 3;
-	priv->mic_gain[0] = 5; /* +24 dB; physical microphone level verified. */
-	priv->mic_gain[1] = 5;
+	priv->hp_gain[0] = priv->is_mt6323 ? 2 : 3;
+	priv->hp_gain[1] = priv->hp_gain[0];
+	priv->mic_gain[0] = priv->is_mt6323 ? 3 : 5;
+	priv->mic_gain[1] = priv->mic_gain[0];
 	platform_set_drvdata(pdev, priv);
-	return devm_snd_soc_register_component(&pdev->dev, &mt6350_component,
-					       &mt6350_dai, 1);
+	return devm_snd_soc_register_component(&pdev->dev, driver, &mt6350_dai, 1);
 }
 
 static const struct of_device_id mt6350_of_match[] = {
+	{ .compatible = "mediatek,mt6323-codec" },
 	{ .compatible = "mediatek,mt6350-codec" },
 	{ }
 };
@@ -786,5 +847,5 @@ static struct platform_driver mt6350_driver = {
 };
 module_platform_driver(mt6350_driver);
 
-MODULE_DESCRIPTION("MT6350 analogue audio codec");
+MODULE_DESCRIPTION("MT6323/MT6350 analogue audio codec");
 MODULE_LICENSE("GPL");

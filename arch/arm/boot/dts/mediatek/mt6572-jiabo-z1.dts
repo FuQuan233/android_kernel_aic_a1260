@@ -15,6 +15,13 @@
 		serial0 = &uart0;
 	};
 
+	sound {
+		compatible = "jiabo,z1-audio";
+		mediatek,platform = <&afe>;
+		mediatek,audio-codec = <&mt6323_codec>;
+		speaker-enable-gpios = <&pio 140 GPIO_ACTIVE_HIGH>;
+	};
+
 	chosen {
 		stdout-path = "serial0:921600n8";
 
@@ -107,6 +114,15 @@
 };
 
 &soc {
+	afe: audio-controller@11140000 {
+		compatible = "mediatek,mt6572-afe";
+		reg = <0x11140000 0x1000>;
+		interrupts = <GIC_SPI 64 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&topckgen CLK_TOP_AUDIO>;
+		clock-names = "audio";
+		#sound-dai-cells = <0>;
+	};
+
 	pwrap: pwrap@1000f000 {
 		compatible = "mediatek,mt6572-pwrap";
 		reg = <0x1000f000 0x1000>;
@@ -123,6 +139,11 @@
 			interrupt-controller;
 			#address-cells = <0>;
 			#interrupt-cells = <2>;
+
+			mt6323_codec: audio-codec {
+				compatible = "mediatek,mt6323-codec";
+				#sound-dai-cells = <0>;
+			};
 
 			keys {
 				compatible = "mediatek,mt6323-keys";

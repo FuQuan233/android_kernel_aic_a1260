@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* MT6580 internal ADDA: DL1 playback and VUL capture. */
+/* MT6572/MT6580 internal ADDA: DL1 playback and VUL capture. */
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
@@ -599,6 +599,7 @@ static const struct dev_pm_ops mt6580_pm_ops = {
 };
 
 static const struct of_device_id mt6580_afe_of_match[] = {
+	{ .compatible = "mediatek,mt6572-afe" },
 	{ .compatible = "mediatek,mt6580-afe" },
 	{}
 };
@@ -614,6 +615,6 @@ static struct platform_driver mt6580_afe_driver = {
 };
 module_platform_driver(mt6580_afe_driver);
 
-MODULE_DESCRIPTION("MediaTek MT6580 internal ADDA AFE");
+MODULE_DESCRIPTION("MediaTek MT6572/MT6580 internal ADDA AFE");
 MODULE_AUTHOR("A1260 kernel contributors");
 MODULE_LICENSE("GPL");

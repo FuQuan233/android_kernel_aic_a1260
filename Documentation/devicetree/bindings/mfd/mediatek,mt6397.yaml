@@ -115,13 +115,14 @@ properties:
   audio-codec:
     type: object
     description:
-      Audio codec support with MT6358 and MT6397.
+      Integrated PMIC audio codec.
     additionalProperties: true
 
     properties:
       compatible:
         oneOf:
           - enum:
+              - mediatek,mt6323-codec
               - mediatek,mt6358-sound
               - mediatek,mt6359-codec
               - mediatek,mt6397-codec
