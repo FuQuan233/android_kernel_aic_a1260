@@ -40,12 +40,15 @@ properties:
       - description: DSI controller registers
       - description: Display overlay registers for the LK framebuffer handoff
       - description: Display mutex registers for committing overlay changes
+      - description: Display RDMA registers for completing LK direct-link setup
 
   reg-names:
+    minItems: 3
     items:
       - const: dsi
       - const: ovl
       - const: mutex
+      - const: rdma
 
   memory-region:
     maxItems: 1

@@ -163,8 +163,9 @@
 
 	dsi@1400c000 {
 		compatible = "mediatek,mt6572-dsi-lk";
-		reg = <0x1400c000 0x1000>, <0x14007000 0x1000>, <0x1400e000 0x1000>;
-		reg-names = "dsi", "ovl", "mutex";
+		reg = <0x1400c000 0x1000>, <0x14007000 0x1000>,
+		      <0x1400e000 0x1000>, <0x14008000 0x1000>;
+		reg-names = "dsi", "ovl", "mutex", "rdma";
 		memory-region = <&lk_scanout>;
 		#address-cells = <1>;
 		#size-cells = <0>;

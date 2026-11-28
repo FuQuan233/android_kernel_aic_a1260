@@ -4,6 +4,7 @@
  * framebuffer. LK provides the video timing and D-PHY setup.
  */
 
+#include <linux/bitfield.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
@@ -24,6 +25,8 @@
 #define DSI_RESET		BIT(0)
 #define DSI_MODE_CTRL		0x014
 #define DSI_MODE_MASK		GENMASK(1, 0)
+#define DSI_VACT_NL		0x02c
+#define DSI_VACT_LINES		GENMASK(11, 0)
 #define DSI_CMDQ_SIZE		0x060
 #define DSI_PHY_LCCON		0x104
 #define DSI_LC_HS_TX_EN		BIT(0)
@@ -33,6 +36,8 @@
 
 #define OVL_ENABLE		0x00c
 #define OVL_ROI_SIZE		0x020
+#define OVL_ROI_WIDTH		GENMASK(11, 0)
+#define OVL_ROI_HEIGHT		GENMASK(27, 16)
 #define OVL_SRC_CON		0x02c
 #define OVL_SRC_LAYERS		GENMASK(3, 0)
 #define OVL_LAYER_LOGO		BIT(2)
@@ -43,8 +48,17 @@
 #define OVL_L3_OFFSET		0x09c
 #define OVL_L3_ADDR		0x0a0
 
+#define RDMA_GLOBAL_CON		0x010
+#define RDMA_ENGINE_EN		BIT(0)
+#define RDMA_MEMORY_MODE	BIT(1)
+#define RDMA_SIZE_CON0		0x014
+#define RDMA_WIDTH		GENMASK(11, 0)
+#define RDMA_SIZE_CON1		0x018
+#define RDMA_HEIGHT		GENMASK(19, 0)
+
 #define DISP_MUTEX_COMMIT	0x00c
 #define DISP_MUTEX_OVL		BIT(3)
+#define DISP_MUTEX_RDMA		BIT(10)
 #define DISP_MUTEX0_EN		0x020
 #define DISP_MUTEX0_LOCK	0x024
 #define DISP_MUTEX_REQUEST	BIT(0)
@@ -58,6 +72,7 @@ struct mt6572_lk_dsi {
 	void __iomem *regs;
 	void __iomem *ovl;
 	void __iomem *mutex;
+	void __iomem *rdma;
 	resource_size_t scanout;
 	bool command_mode;
 };
@@ -66,7 +81,10 @@ static int mt6572_lk_dsi_handoff_scanout(struct mt6572_lk_dsi *dsi)
 {
 	void __iomem *ovl = dsi->ovl;
 	void __iomem *mutex = dsi->mutex;
-	u32 sources, layer, status;
+	void __iomem *rdma = dsi->rdma;
+	u32 sources, layer, roi, status;
+	u32 commit = DISP_MUTEX_OVL;
+	u32 rdma_size = 0, height = 0;
 	int ret;
 
 	if (!ovl)
@@ -74,10 +92,11 @@ static int mt6572_lk_dsi_handoff_scanout(struct mt6572_lk_dsi *dsi)
 
 	sources = readl(ovl + OVL_SRC_CON);
 	layer = readl(ovl + OVL_L3_CON);
+	roi = readl(ovl + OVL_ROI_SIZE);
 	if (readl(ovl + OVL_ENABLE) != 1 ||
 	    (sources & (OVL_SRC_LAYERS & ~OVL_LAYER_LOGO)) != OVL_LAYER_SCANOUT ||
 	    readl(ovl + OVL_L3_ADDR) != dsi->scanout ||
-	    readl(ovl + OVL_L3_SRC_SIZE) != readl(ovl + OVL_ROI_SIZE) ||
+	    readl(ovl + OVL_L3_SRC_SIZE) != roi ||
 	    readl(ovl + OVL_L3_OFFSET) ||
 	    readl(mutex + DISP_MUTEX0_EN) != 1 ||
 	    !(readl(mutex + DISP_MUTEX0_MOD) & DISP_MUTEX_OVL) ||
@@ -87,13 +106,31 @@ static int mt6572_lk_dsi_handoff_scanout(struct mt6572_lk_dsi *dsi)
 	if (readl(mutex + DISP_MUTEX0_LOCK))
 		return -EBUSY;
 
-	/* The running video pipeline latches OVL changes on mutex release. */
+	/* LK leaves the direct-link RDMA height at zero on Z1. */
+	if (rdma && (readl(mutex + DISP_MUTEX0_MOD) & DISP_MUTEX_RDMA) &&
+	    (readl(rdma + RDMA_GLOBAL_CON) & (RDMA_ENGINE_EN | RDMA_MEMORY_MODE)) ==
+		RDMA_ENGINE_EN &&
+	    FIELD_GET(RDMA_WIDTH, readl(rdma + RDMA_SIZE_CON0)) ==
+		FIELD_GET(OVL_ROI_WIDTH, roi)) {
+		rdma_size = readl(rdma + RDMA_SIZE_CON1);
+		if (!FIELD_GET(RDMA_HEIGHT, rdma_size) &&
+		    FIELD_GET(OVL_ROI_HEIGHT, roi) ==
+			FIELD_GET(DSI_VACT_LINES, readl(dsi->regs + DSI_VACT_NL)))
+			height = FIELD_GET(OVL_ROI_HEIGHT, roi);
+	}
+
+	/* The running video pipeline latches changes on mutex release. */
 	writel(DISP_MUTEX_REQUEST, mutex + DISP_MUTEX0_LOCK);
 	ret = readl_poll_timeout(mutex + DISP_MUTEX0_LOCK, status,
 				 status & DISP_MUTEX_ACQUIRED, 10, 100000);
 	if (!ret) {
 		writel(sources & ~OVL_LAYER_LOGO, ovl + OVL_SRC_CON);
 		writel(layer & ~OVL_L3_SRCKEY_EN, ovl + OVL_L3_CON);
+		if (height) {
+			writel((rdma_size & ~RDMA_HEIGHT) | FIELD_PREP(RDMA_HEIGHT, height),
+			       rdma + RDMA_SIZE_CON1);
+			commit |= DISP_MUTEX_RDMA;
+		}
 	}
 	writel(0, mutex + DISP_MUTEX0_LOCK);
 	if (ret)
@@ -104,8 +141,12 @@ static int mt6572_lk_dsi_handoff_scanout(struct mt6572_lk_dsi *dsi)
 	if (ret)
 		return ret;
 
-	return readl_poll_timeout(mutex + DISP_MUTEX_COMMIT, status,
-				  !(status & DISP_MUTEX_OVL), 10, 100000);
+	ret = readl_poll_timeout(mutex + DISP_MUTEX_COMMIT, status,
+				 !(status & commit), 10, 100000);
+	if (!ret && height)
+		dev_info(dsi->host.dev, "Initialized LK direct-link RDMA height to %u lines\n",
+			 height);
+	return ret;
 }
 
 static ssize_t mt6572_lk_dsi_transfer(struct mipi_dsi_host *host,
@@ -277,6 +318,12 @@ static int mt6572_lk_dsi_probe(struct platform_device *pdev)
 		dsi->mutex = devm_platform_ioremap_resource_byname(pdev, "mutex");
 		if (IS_ERR(dsi->mutex))
 			return PTR_ERR(dsi->mutex);
+
+		if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "rdma")) {
+			dsi->rdma = devm_platform_ioremap_resource_byname(pdev, "rdma");
+			if (IS_ERR(dsi->rdma))
+				return PTR_ERR(dsi->rdma);
+		}
 
 		ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &scanout);
 		if (ret)
