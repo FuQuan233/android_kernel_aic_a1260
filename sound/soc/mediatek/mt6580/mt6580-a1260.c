@@ -8,9 +8,14 @@
 
 struct a1260_audio {
 	struct snd_soc_card card;
-	struct snd_soc_dai_link link;
+	struct snd_soc_dai_link links[2];
 	struct snd_soc_dai_link_component cpu, platform, codec;
+	struct snd_soc_dai_link_component fm_cpu;
 	struct gpio_desc *speaker_enable;
+};
+
+static struct snd_soc_dai_link_component fm_codec = {
+	.name = "snd-soc-dummy", .dai_name = "snd-soc-dummy-dai",
 };
 
 static int speaker_event(struct snd_soc_dapm_widget *w,
@@ -100,7 +105,7 @@ static int a1260_audio_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	priv->codec.dai_name = "mt6350-hifi";
-	priv->link = (struct snd_soc_dai_link) {
+	priv->links[0] = (struct snd_soc_dai_link) {
 		.name = is_z1 ? "MT6572 ADDA" : "MT6580 ADDA",
 		.stream_name = is_z1 ? "MT6572 PCM" : "MT6580 PCM",
 		.cpus = &priv->cpu, .num_cpus = 1,
@@ -108,10 +113,21 @@ static int a1260_audio_probe(struct platform_device *pdev)
 		.codecs = &priv->codec, .num_codecs = 1,
 		.init = a1260_link_init,
 	};
+	if (is_z1) {
+		priv->fm_cpu.of_node = priv->cpu.of_node;
+		priv->fm_cpu.dai_name = "mt6572-fm";
+		priv->links[1] = (struct snd_soc_dai_link) {
+			.name = "MT6572 FM", .stream_name = "MT6572 FM",
+			.cpus = &priv->fm_cpu, .num_cpus = 1,
+			.platforms = &priv->platform, .num_platforms = 1,
+			.codecs = &fm_codec, .num_codecs = 1,
+			.capture_only = 1,
+		};
+	}
 	priv->card = (struct snd_soc_card) {
 		.name = is_z1 ? "mt6572-z1" : "mt6580-a1260",
 		.owner = THIS_MODULE, .dev = dev,
-		.dai_link = &priv->link, .num_links = 1,
+		.dai_link = priv->links, .num_links = is_z1 ? 2 : 1,
 		.controls = a1260_controls, .num_controls = ARRAY_SIZE(a1260_controls),
 		.dapm_widgets = a1260_widgets, .num_dapm_widgets = ARRAY_SIZE(a1260_widgets),
 		.dapm_routes = is_z1 ? z1_routes : a1260_routes,

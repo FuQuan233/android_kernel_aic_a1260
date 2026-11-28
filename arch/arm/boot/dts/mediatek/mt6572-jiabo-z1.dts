@@ -22,6 +22,18 @@
 		speaker-enable-gpios = <&pio 140 GPIO_ACTIVE_HIGH>;
 	};
 
+	headphone-detect {
+		compatible = "gpio-keys";
+
+		headphone {
+			label = "Headphone jack";
+			gpios = <&pio 135 GPIO_ACTIVE_HIGH>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_HEADPHONE_INSERT>;
+			debounce-interval = <25>;
+		};
+	};
+
 	chosen {
 		stdout-path = "serial0:921600n8";
 

@@ -5,6 +5,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <sound/pcm_params.h>
@@ -13,13 +14,18 @@
 #define AUDIO_TOP_CON0		0x0000
 #define AFE_DAC_CON0		0x0010
 #define AFE_DAC_CON1		0x0014
+#define AFE_I2S_CON		0x0018
 #define AFE_CONN1		0x0024
 #define AFE_CONN2		0x0028
 #define AFE_CONN3		0x002c
+#define AFE_CONN4		0x0030
 #define AFE_I2S_CON1		0x0034
 #define AFE_DL1_BASE		0x0040
 #define AFE_DL1_CUR		0x0044
 #define AFE_DL1_END		0x0048
+#define AFE_AWB_BASE		0x0070
+#define AFE_AWB_END		0x0078
+#define AFE_AWB_CUR		0x007c
 #define AFE_VUL_BASE		0x0080
 #define AFE_VUL_END		0x0088
 #define AFE_VUL_CUR		0x008c
@@ -30,6 +36,7 @@
 #define ADDA_UL_DL_CON0		0x0124
 #define ADDA_NEWIF_CFG0		0x0138
 #define ADDA_NEWIF_CFG1		0x013c
+#define AFE_SGEN_CON0		0x01f0
 #define ADDA_PREDIS_CON0		0x0260
 #define ADDA_PREDIS_CON1		0x0264
 #define IRQ_MCU_CON		0x03a0
@@ -38,6 +45,13 @@
 #define IRQ_MCU_CNT1		0x03ac
 #define IRQ_MCU_CNT2		0x03b0
 #define FPGA_CFG1		0x04c4
+#define AFE_ASRC_CON0		0x0500
+#define AFE_ASRC_CON13		0x0550
+#define AFE_ASRC_CON14		0x0554
+#define AFE_ASRC_CON15		0x0558
+#define AFE_ASRC_CON16		0x055c
+#define AFE_ASRC_CON17		0x0560
+#define AFE_ASRC_CON20		0x056c
 
 #define AFE_PDN			BIT(2)
 #define ADC_PDN			BIT(24)
@@ -45,6 +59,12 @@
 #define PCM_BUFFER_MAX		(256 * 1024)
 #define PLAYBACK		SNDRV_PCM_STREAM_PLAYBACK
 #define CAPTURE			SNDRV_PCM_STREAM_CAPTURE
+#define MT6572_FM_DAI		1
+#define FM_AWB_CHANNELS		(BIT(16) | BIT(22))
+#define FM_I2S_CONFIG		(BIT(31) | BIT(3) | BIT(2))
+#define FM_I2S_PDN		BIT(6)
+#define FM_SRC_ENABLE		(BIT(6) | BIT(0))
+#define FM_CAPTURE_RATE		44100
 
 struct mt6580_stream {
 	struct snd_pcm_substream *substream;
@@ -55,6 +75,7 @@ struct mt6580_stream {
 	unsigned int period_frames;
 	bool configured;
 	bool running;
+	bool fm;
 };
 
 struct mt6580_afe {
@@ -73,6 +94,10 @@ static const unsigned int playback_rates[] = {
 };
 
 static const unsigned int capture_rates[] = { 8000, 16000, 32000, 48000 };
+static const unsigned int fm_rates[] = { FM_CAPTURE_RATE };
+static const struct snd_pcm_hw_constraint_list fm_rate_constraint = {
+	.count = ARRAY_SIZE(fm_rates), .list = fm_rates,
+};
 
 static const struct snd_pcm_hw_constraint_list rate_constraints[] = {
 	[PLAYBACK] = {
@@ -144,13 +169,35 @@ static void mt6580_configure(struct mt6580_afe *afe, int direction)
 		writel(value, afe->base + ADDA_DL_SRC0);
 		writel(0xf74f0000, afe->base + ADDA_DL_SRC1);
 		writel((fs << 8) | BIT(3), afe->base + AFE_I2S_CON1);
-		afe_update(afe, AFE_DAC_CON1, 0xf | (0xf << 8) | BIT(21),
-			   fs | (fs << 8) | (s->channels == 1 ? BIT(21) : 0));
+		afe_update(afe, AFE_DAC_CON1, 0xf | BIT(21),
+			   fs | (s->channels == 1 ? BIT(21) : 0));
+		if (!afe->stream[CAPTURE].fm)
+			afe_update(afe, AFE_DAC_CON1, 0xf << 8, fs << 8);
 		writel(lower_32_bits(s->dma_addr), afe->base + AFE_DL1_BASE);
 		writel(lower_32_bits(s->dma_addr + s->dma_bytes - 1),
 		       afe->base + AFE_DL1_END);
 		afe_update(afe, IRQ_MCU_CON, 0xf << 4, fs << 4);
 		writel(s->period_frames, afe->base + IRQ_MCU_CNT1);
+	} else if (s->fm) {
+		/* MT6627 is the I2S clock master on the internal CONNSYS pins. */
+		writel(FM_I2S_CONFIG, afe->base + AFE_I2S_CON);
+		afe_update(afe, FPGA_CFG1, BIT(8), 0);
+		afe_update(afe, AFE_SGEN_CON0, GENMASK(31, 28), GENMASK(31, 28));
+		/* The stock MT6572 route converts the asynchronous 32 kHz FM clock. */
+		afe_update(afe, AFE_CONN4, BIT(30), 0);
+		afe_update(afe, AFE_DAC_CON1, GENMASK(15, 8) | BIT(24),
+			   (fs << 12) | (fs << 8));
+		afe_update(afe, AFE_ASRC_CON13, BIT(16), 0);
+		writel(0xdc8000, afe->base + AFE_ASRC_CON14);
+		writel(0xa00000, afe->base + AFE_ASRC_CON15);
+		writel(0x075987, afe->base + AFE_ASRC_CON16);
+		writel(0x001fbd, afe->base + AFE_ASRC_CON17);
+		writel(0x001b00, afe->base + AFE_ASRC_CON20);
+		writel(lower_32_bits(s->dma_addr), afe->base + AFE_AWB_BASE);
+		writel(lower_32_bits(s->dma_addr + s->dma_bytes - 1),
+		       afe->base + AFE_AWB_END);
+		afe_update(afe, IRQ_MCU_CON, 0xf << 8, fs << 8);
+		writel(s->period_frames, afe->base + IRQ_MCU_CNT2);
 	} else {
 		afe_update(afe, AUDIO_TOP_CON0, ADC_PDN, 0);
 		switch (s->rate) {
@@ -198,6 +245,15 @@ static void mt6580_start(struct mt6580_afe *afe, int direction)
 		writel(BIT(0), afe->base + IRQ_MCU_CLR);
 		afe_update(afe, IRQ_MCU_CON, BIT(0), BIT(0));
 		afe_update(afe, AFE_DAC_CON0, BIT(1), BIT(1));
+	} else if (afe->stream[CAPTURE].fm) {
+		/* I00/I01 (I2S input) feed O05/O06 (AWB capture). */
+		afe_update(afe, AUDIO_TOP_CON0, FM_I2S_PDN, 0);
+		afe_update(afe, AFE_CONN2, FM_AWB_CHANNELS, FM_AWB_CHANNELS);
+		afe_update(afe, AFE_ASRC_CON0, FM_SRC_ENABLE, FM_SRC_ENABLE);
+		afe_update(afe, AFE_I2S_CON, BIT(0), BIT(0));
+		writel(BIT(1), afe->base + IRQ_MCU_CLR);
+		afe_update(afe, IRQ_MCU_CON, BIT(1), BIT(1));
+		afe_update(afe, AFE_DAC_CON0, BIT(6), BIT(6));
 	} else {
 		afe_update(afe, AUDIO_TOP_CON0, ADC_PDN, 0);
 		afe_update(afe, AFE_CONN3, BIT(0) | BIT(3), BIT(0) | BIT(3));
@@ -220,6 +276,14 @@ static void mt6580_stop(struct mt6580_afe *afe, int direction)
 		afe_update(afe, AFE_I2S_CON1, BIT(0), 0);
 		afe_update(afe, FPGA_CFG1, BIT(4), BIT(4));
 		afe_update(afe, AUDIO_TOP_CON0, DAC_PDN, DAC_PDN);
+	} else if (afe->stream[CAPTURE].fm) {
+		afe_update(afe, IRQ_MCU_CON, BIT(1), 0);
+		afe_update(afe, AFE_DAC_CON0, BIT(6), 0);
+		writel(BIT(1), afe->base + IRQ_MCU_CLR);
+		afe_update(afe, AFE_I2S_CON, BIT(0), 0);
+		afe_update(afe, AFE_ASRC_CON0, FM_SRC_ENABLE, 0);
+		afe_update(afe, AUDIO_TOP_CON0, FM_I2S_PDN, FM_I2S_PDN);
+		afe_update(afe, AFE_CONN2, FM_AWB_CHANNELS, 0);
 	} else {
 		afe_update(afe, IRQ_MCU_CON, BIT(1), 0);
 		afe_update(afe, AFE_DAC_CON0, BIT(3), 0);
@@ -265,6 +329,8 @@ static int mt6580_startup(struct snd_pcm_substream *substream,
 			 struct snd_soc_dai *dai)
 {
 	struct mt6580_afe *afe = snd_soc_dai_get_drvdata(dai);
+	struct mt6580_stream *s = &afe->stream[substream->stream];
+	bool fm = dai->driver->id == MT6572_FM_DAI;
 	unsigned long flags;
 	int ret;
 
@@ -272,7 +338,8 @@ static int mt6580_startup(struct snd_pcm_substream *substream,
 	if (ret < 0)
 		return ret;
 	ret = snd_pcm_hw_constraint_list(substream->runtime, 0,
-			SNDRV_PCM_HW_PARAM_RATE, &rate_constraints[substream->stream]);
+			SNDRV_PCM_HW_PARAM_RATE,
+			fm ? &fm_rate_constraint : &rate_constraints[substream->stream]);
 	if (ret < 0)
 		return ret;
 	ret = snd_pcm_hw_constraint_step(substream->runtime, 0,
@@ -297,7 +364,14 @@ static int mt6580_startup(struct snd_pcm_substream *substream,
 	if (ret < 0)
 		return ret;
 	spin_lock_irqsave(&afe->lock, flags);
-	afe->stream[substream->stream].substream = substream;
+	/* VUL and AWB share the IRQ2 period counter. */
+	if (s->substream) {
+		spin_unlock_irqrestore(&afe->lock, flags);
+		pm_runtime_put(afe->dev);
+		return -EBUSY;
+	}
+	s->substream = substream;
+	s->fm = fm;
 	spin_unlock_irqrestore(&afe->lock, flags);
 	return 0;
 }
@@ -315,6 +389,7 @@ static void mt6580_shutdown(struct snd_pcm_substream *substream,
 	s->running = false;
 	s->configured = false;
 	s->substream = NULL;
+	s->fm = false;
 	spin_unlock_irqrestore(&afe->lock, flags);
 	synchronize_irq(afe->irq);
 	pm_runtime_put(afe->dev);
@@ -335,10 +410,14 @@ static int mt6580_hw_params(struct snd_pcm_substream *substream,
 	    params_buffer_bytes(params) % 64 || params_period_bytes(params) % 64 ||
 	    upper_32_bits(substream->runtime->dma_addr + params_buffer_bytes(params) - 1))
 		return -EINVAL;
-	if (substream->stream == CAPTURE &&
+	if (dai->driver->id == MT6572_FM_DAI) {
+		if (params_rate(params) != FM_CAPTURE_RATE || params_channels(params) != 2)
+			return -EINVAL;
+	} else if (substream->stream == CAPTURE &&
 	    params_rate(params) != 8000 && params_rate(params) != 16000 &&
-	    params_rate(params) != 32000 && params_rate(params) != 48000)
+	    params_rate(params) != 32000 && params_rate(params) != 48000) {
 		return -EINVAL;
+	}
 
 	spin_lock_irqsave(&afe->lock, flags);
 	if (s->running) {
@@ -430,11 +509,13 @@ static snd_pcm_uframes_t mt6580_pointer(struct snd_soc_component *component,
 	struct mt6580_stream *s = &afe->stream[substream->stream];
 	unsigned long flags;
 	u32 hwptr, offset = 0;
+	unsigned int reg;
 
 	spin_lock_irqsave(&afe->lock, flags);
 	if (afe->powered && s->configured) {
-		hwptr = readl(afe->base +
-			(substream->stream == PLAYBACK ? AFE_DL1_CUR : AFE_VUL_CUR));
+		reg = substream->stream == PLAYBACK ? AFE_DL1_CUR :
+			s->fm ? AFE_AWB_CUR : AFE_VUL_CUR;
+		hwptr = readl(afe->base + reg);
 		if (hwptr >= s->dma_addr && hwptr - s->dma_addr < s->dma_bytes)
 			offset = hwptr - s->dma_addr;
 	}
@@ -476,7 +557,7 @@ static const struct snd_soc_dai_ops mt6580_dai_ops = {
 	.trigger = mt6580_trigger,
 };
 
-static struct snd_soc_dai_driver mt6580_dai = {
+static struct snd_soc_dai_driver mt6580_dai[] = { {
 	.name = "mt6580-adda",
 	.playback = {
 		.stream_name = "Playback", .channels_min = 1, .channels_max = 2,
@@ -492,7 +573,17 @@ static struct snd_soc_dai_driver mt6580_dai = {
 		.formats = SNDRV_PCM_FMTBIT_S16_LE,
 	},
 	.ops = &mt6580_dai_ops,
-};
+}, {
+	.id = MT6572_FM_DAI,
+	.name = "mt6572-fm",
+	.capture = {
+		.stream_name = "FM Capture", .channels_min = 2, .channels_max = 2,
+		.rates = SNDRV_PCM_RATE_44100,
+		.rate_min = FM_CAPTURE_RATE, .rate_max = FM_CAPTURE_RATE,
+		.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	},
+	.ops = &mt6580_dai_ops,
+} };
 
 static int mt6580_runtime_suspend(struct device *dev)
 {
@@ -502,6 +593,12 @@ static int mt6580_runtime_suspend(struct device *dev)
 	spin_lock_irqsave(&afe->lock, flags);
 	afe_update(afe, IRQ_MCU_CON, 3, 0);
 	afe_update(afe, AFE_DAC_CON0, BIT(0) | BIT(1) | BIT(3), 0);
+	if (of_machine_is_compatible("jiabo,z1")) {
+		afe_update(afe, AFE_DAC_CON0, BIT(6), 0);
+		afe_update(afe, AFE_I2S_CON, BIT(0), 0);
+		afe_update(afe, AFE_ASRC_CON0, FM_SRC_ENABLE, 0);
+		afe_update(afe, AUDIO_TOP_CON0, FM_I2S_PDN, FM_I2S_PDN);
+	}
 	afe_update(afe, ADDA_DL_SRC0, BIT(0), 0);
 	afe_update(afe, AFE_I2S_CON1, BIT(0), 0);
 	afe_update(afe, ADDA_UL_SRC0, BIT(0), 0);
@@ -590,7 +687,9 @@ static int mt6580_afe_probe(struct platform_device *pdev)
 		return ret;
 	pm_runtime_put_sync_suspend(dev);
 	return devm_snd_soc_register_component(dev, &mt6580_component,
-					       &mt6580_dai, 1);
+					       mt6580_dai,
+					       of_machine_is_compatible("jiabo,z1") ?
+					       ARRAY_SIZE(mt6580_dai) : 1);
 }
 
 static const struct dev_pm_ops mt6580_pm_ops = {

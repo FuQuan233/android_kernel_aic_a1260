@@ -9,3 +9,11 @@ config MT6580_CONSYS
 	  Real CONSYS power, BTIF/STP transport, ROM-patch loader and WMT
 	  function management for the MT6572 and MT6580 connectivity blocks.
 	  The associated WLAN driver communicates with its firmware via AHB.
+
+config MT6572_FM
+	bool "MediaTek MT6572 integrated MT6627 FM receiver"
+	depends on MT6580_CONSYS
+	select FW_LOADER
+	help
+	  Enable the MT6627 receive path and the MediaTek /dev/fm interface
+	  on supported MT6572 boards.

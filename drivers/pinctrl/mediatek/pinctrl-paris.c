@@ -992,7 +992,8 @@ static int mtk_pctrl_build_state(struct platform_device *pdev)
 	return 0;
 }
 
-int mtk_paris_pinctrl_probe(struct platform_device *pdev)
+int mtk_paris_pinctrl_probe_with_soc(struct platform_device *pdev,
+				   const struct mtk_pin_soc *soc)
 {
 	struct device *dev = &pdev->dev;
 	struct pinctrl_pin_desc *pins;
@@ -1005,7 +1006,7 @@ int mtk_paris_pinctrl_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, hw);
 
-	hw->soc = device_get_match_data(dev);
+	hw->soc = soc;
 	if (!hw->soc)
 		return -ENOENT;
 
@@ -1080,6 +1081,12 @@ int mtk_paris_pinctrl_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, hw);
 
 	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_paris_pinctrl_probe_with_soc);
+
+int mtk_paris_pinctrl_probe(struct platform_device *pdev)
+{
+	return mtk_paris_pinctrl_probe_with_soc(pdev, device_get_match_data(&pdev->dev));
 }
 EXPORT_SYMBOL_GPL(mtk_paris_pinctrl_probe);
 

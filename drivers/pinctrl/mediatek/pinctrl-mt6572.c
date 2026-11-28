@@ -5,7 +5,9 @@
  */
 
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/slab.h>
 
 #include "pinctrl-mtk-common-v2.h"
 #include "pinctrl-mtk-mt6572.h"
@@ -295,12 +297,36 @@ static const struct of_device_id mt6572_pinctrl_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, mt6572_pinctrl_of_match);
 
+static int mt6572_pinctrl_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct mtk_pin_soc *soc;
+	struct mtk_pin_desc *pins;
+
+	if (!of_machine_is_compatible("jiabo,z1"))
+		return mtk_paris_pinctrl_probe(pdev);
+
+	soc = devm_kmemdup(dev, &mt6572_data, sizeof(mt6572_data), GFP_KERNEL);
+	pins = devm_kmemdup(dev, mtk_pins_mt6572, sizeof(mtk_pins_mt6572), GFP_KERNEL);
+	if (!soc || !pins)
+		return -ENOMEM;
+
+	/* Z1 wires the headphone switch to the GPIO135 pad for EINT0. */
+	pins[30].eint.eint_m = NO_EINT_SUPPORT;
+	pins[30].eint.eint_n = NO_EINT_SUPPORT;
+	pins[135].eint.eint_m = 4;
+	pins[135].eint.eint_n = 0;
+	soc->pins = pins;
+
+	return mtk_paris_pinctrl_probe_with_soc(pdev, soc);
+}
+
 static struct platform_driver mt6572_pinctrl_driver = {
 	.driver = {
 		.name = "mt6572-pinctrl",
 		.of_match_table = mt6572_pinctrl_of_match,
 	},
-	.probe = mtk_paris_pinctrl_probe,
+	.probe = mt6572_pinctrl_probe,
 };
 
 static int __init mt6572_pinctrl_init(void)
