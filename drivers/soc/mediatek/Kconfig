@@ -65,6 +65,15 @@ config MTK_MT6580_PMIC_WRAP
 	  Retain a working firmware link or initialize SPI timing, DIO, cipher
 	  and CRC before registering consumers. Provide SPM command-slot handoff.
 
+config MTK_MT6572_SPM
+	bool "MT6572 SPM system suspend support"
+	depends on ARM && MACH_MT6572 && SUSPEND && MTK_SCPSYS=y
+	help
+	  Use the MediaTek PCM sequencer for suspend-to-RAM on MT6572.
+	  The sequencer switches the AP clocks during suspend and handles
+	  PMIC and connectivity wake events. CPU0, the memory fabric and
+	  the display power state are retained.
+
 config MTK_MT6580_SPM
 	bool "MT6580 SPM system suspend support"
 	depends on ARM && MACH_MT6580 && SUSPEND

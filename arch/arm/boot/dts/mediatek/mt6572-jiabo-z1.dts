@@ -235,16 +235,24 @@
 	status = "okay";
 };
 
-&scpsys {
-	status = "okay";
-};
-
 &gpu {
 	status = "okay";
 };
 
 &scpsys {
 	compatible = "jiabo,z1-scpsys", "mediatek,mt6572-scpsys";
+	status = "okay";
+
+	suspend {
+		compatible = "mediatek,mt6572-spm-suspend";
+		clocks = <&topckgen CLK_TOP_SPM>,
+			 <&topckgen CLK_TOP_MEMSLP_DLYER>;
+		clock-names = "spm", "memslp-dlyer";
+		mediatek,gic = <&gic>;
+		mediatek,wakeup-timer = <&timer>;
+		interrupts = <GIC_SPI 72 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 76 IRQ_TYPE_LEVEL_HIGH>;
+	};
 };
 
 &{/cpus} {

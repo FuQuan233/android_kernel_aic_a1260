@@ -46,6 +46,8 @@ static const struct mtk_gate mt6572_top_gates[] = {
 		       26, &mtk_clk_gate_ops_setclr, CLK_IS_CRITICAL),
 	GATE_MTK(CLK_TOP_AUDIO, "mt6572_audio", "mt6572_axi",
 		  &mt6572_top1_regs, 25, &mtk_clk_gate_ops_setclr),
+	GATE_MTK(CLK_TOP_MEMSLP_DLYER, "mt6572_memslp_dlyer", NULL,
+		  &mt6572_top1_regs, 22, &mtk_clk_gate_ops_setclr),
 };
 
 static DEFINE_SPINLOCK(mt6572_mux_lock);
@@ -73,7 +75,7 @@ static int mt6572_topckgen_probe(struct platform_device *pdev)
 	if (IS_ERR(base))
 		return PTR_ERR(base);
 
-	clks = mtk_devm_alloc_clk_data(dev, CLK_TOP_AUDIO + 1);
+	clks = mtk_devm_alloc_clk_data(dev, CLK_TOP_MEMSLP_DLYER + 1);
 	if (!clks)
 		return -ENOMEM;
 

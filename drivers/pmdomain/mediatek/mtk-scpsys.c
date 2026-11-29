@@ -1318,8 +1318,9 @@ static int scpsys_probe(struct platform_device *pdev)
 				ret);
 	}
 
-	/* The MT6580 suspend child shares PCM registers, not genpd controls. */
-	if (of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6580-scpsys")) {
+	/* Suspend children share the SPM registers with this provider. */
+	if (of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6580-scpsys") ||
+	    of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6572-scpsys")) {
 		ret = devm_of_platform_populate(&pdev->dev);
 		if (ret)
 			dev_err(&pdev->dev, "Could not populate suspend child: %d\n", ret);
