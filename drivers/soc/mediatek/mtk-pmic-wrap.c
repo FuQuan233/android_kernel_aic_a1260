@@ -6,6 +6,7 @@
 #include <linux/clk.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -1445,14 +1446,31 @@ static bool pwrap_is_fsm_idle_and_sync_idle(struct pmic_wrapper *wrp)
 		(val & PWRAP_STATE_SYNC_IDLE0);
 }
 
+static int pwrap_wait_for_wacs2(struct pmic_wrapper *wrp,
+			      bool (*ready)(struct pmic_wrapper *))
+{
+	bool done;
+
+	/*
+	 * MT6572 uses a broadcast GPT clock event with dummy local timers.
+	 * A sleeping poll can wait a full jiffy for each PMIC register read,
+	 * including the RTC accesses needed to enter and leave suspend.
+	 */
+	if (wrp->master->type == PWRAP_MT6572)
+		return readx_poll_timeout_atomic(ready, wrp, done, done,
+						 PWRAP_POLL_DELAY_US,
+						 PWRAP_POLL_TIMEOUT_US);
+
+	return readx_poll_timeout(ready, wrp, done, done, PWRAP_POLL_DELAY_US,
+				  PWRAP_POLL_TIMEOUT_US);
+}
+
 static int pwrap_read16(struct pmic_wrapper *wrp, u32 adr, u32 *rdata)
 {
-	bool tmp;
 	int ret;
 	u32 val;
 
-	ret = readx_poll_timeout(pwrap_is_fsm_idle, wrp, tmp, tmp,
-				 PWRAP_POLL_DELAY_US, PWRAP_POLL_TIMEOUT_US);
+	ret = pwrap_wait_for_wacs2(wrp, pwrap_is_fsm_idle);
 	if (ret) {
 		pwrap_leave_fsm_vldclr(wrp);
 		return ret;
@@ -1464,8 +1482,7 @@ static int pwrap_read16(struct pmic_wrapper *wrp, u32 adr, u32 *rdata)
 		val = (adr >> 1) << 16;
 	pwrap_writel(wrp, val, PWRAP_WACS2_CMD);
 
-	ret = readx_poll_timeout(pwrap_is_fsm_vldclr, wrp, tmp, tmp,
-				 PWRAP_POLL_DELAY_US, PWRAP_POLL_TIMEOUT_US);
+	ret = pwrap_wait_for_wacs2(wrp, pwrap_is_fsm_vldclr);
 	if (ret)
 		return ret;
 
@@ -1519,11 +1536,9 @@ static int pwrap_read(struct pmic_wrapper *wrp, u32 adr, u32 *rdata)
 
 static int pwrap_write16(struct pmic_wrapper *wrp, u32 adr, u32 wdata)
 {
-	bool tmp;
 	int ret;
 
-	ret = readx_poll_timeout(pwrap_is_fsm_idle, wrp, tmp, tmp,
-				 PWRAP_POLL_DELAY_US, PWRAP_POLL_TIMEOUT_US);
+	ret = pwrap_wait_for_wacs2(wrp, pwrap_is_fsm_idle);
 	if (ret) {
 		pwrap_leave_fsm_vldclr(wrp);
 		return ret;
