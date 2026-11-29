@@ -327,6 +327,32 @@
 		reset-gpios = <&pio 145 GPIO_ACTIVE_LOW>;
 		touchscreen-size-x = <240>;
 		touchscreen-size-y = <320>;
+
+		touch-overlay {
+			segment-back {
+				x-origin = <80>;
+				y-origin = <400>;
+				x-size = <1>;
+				y-size = <1>;
+				linux,code = <KEY_BACK>;
+			};
+
+			segment-home {
+				x-origin = <120>;
+				y-origin = <400>;
+				x-size = <1>;
+				y-size = <1>;
+				linux,code = <KEY_HOMEPAGE>;
+			};
+
+			segment-recent-apps {
+				x-origin = <200>;
+				y-origin = <400>;
+				x-size = <1>;
+				y-size = <1>;
+				linux,code = <KEY_APPSELECT>;
+			};
+		};
 	};
 };
 

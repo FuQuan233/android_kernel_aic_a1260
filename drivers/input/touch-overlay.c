@@ -181,7 +181,7 @@ static bool touch_overlay_button_event(struct input_dev *input,
 				       struct input_mt_pos *pos, int slot)
 {
 	struct input_mt *mt = input->mt;
-	struct input_mt_slot *s = &mt->slots[slot];
+	struct input_mt_slot *s = mt ? &mt->slots[slot] : NULL;
 	bool button_contact = touch_overlay_segment_event(segment, pos);
 
 	if (segment->slot == slot && segment->pressed) {
@@ -193,11 +193,13 @@ static bool touch_overlay_button_event(struct input_dev *input,
 			return false;
 		}
 		/* ignore sliding on the button while pressed */
-		s->frame = mt->frame;
+		if (s)
+			s->frame = mt->frame;
 		return true;
 	} else if (button_contact) {
 		input_report_key(input, segment->key, true);
-		s->frame = mt->frame;
+		if (s)
+			s->frame = mt->frame;
 		segment->slot = slot;
 		segment->pressed = true;
 		return true;
@@ -208,7 +210,8 @@ static bool touch_overlay_button_event(struct input_dev *input,
 
 /**
  * touch_overlay_sync_frame - update the status of the segments and report
- * buttons whose tracked slot is unused.
+ * buttons whose tracked slot is unused. Single-touch drivers call this
+ * on release.
  * @list: pointer to the list that holds the segments
  * @input: pointer to the input device associated to the contact
  */
@@ -216,7 +219,6 @@ void touch_overlay_sync_frame(struct list_head *list, struct input_dev *input)
 {
 	struct touch_overlay_segment *segment;
 	struct input_mt *mt = input->mt;
-	struct input_mt_slot *s;
 	struct list_head *ptr;
 
 	list_for_each(ptr, list) {
@@ -224,8 +226,8 @@ void touch_overlay_sync_frame(struct list_head *list, struct input_dev *input)
 		if (!segment->key)
 			continue;
 
-		s = &mt->slots[segment->slot];
-		if (!input_mt_is_used(mt, s) && segment->pressed) {
+		if (segment->pressed &&
+		    (!mt || !input_mt_is_used(mt, &mt->slots[segment->slot]))) {
 			input_report_key(input, segment->key, false);
 			segment->pressed = false;
 		}

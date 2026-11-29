@@ -11,7 +11,10 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
+#include <linux/input/mt.h>
+#include <linux/input/touch-overlay.h>
 #include <linux/input/touchscreen.h>
+#include <linux/list.h>
 #include <linux/unaligned.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
@@ -33,9 +36,11 @@ struct cst816x_priv {
 	struct gpio_desc *reset;
 	struct input_dev *input;
 	struct touchscreen_properties prop;
+	struct list_head touch_overlay;
 	unsigned int keycode[CST816X_NUM_KEYS];
 	unsigned int keycodemax;
 	bool is_cst836u;
+	bool key_contact;
 };
 
 static int cst816x_parse_keycodes(struct device *dev, struct cst816x_priv *priv)
@@ -134,6 +139,8 @@ static bool cst816x_process_touch(struct cst816x_priv *priv,
 
 static int cst816x_register_input(struct cst816x_priv *priv)
 {
+	int error;
+
 	priv->input = devm_input_allocate_device(&priv->client->dev);
 	if (!priv->input)
 		return -ENOMEM;
@@ -150,8 +157,13 @@ static int cst816x_register_input(struct cst816x_priv *priv)
 	touchscreen_parse_properties(priv->input, false, &priv->prop);
 	input_set_capability(priv->input, EV_KEY, BTN_TOUCH);
 
-	if (priv->is_cst836u)
+	if (priv->is_cst836u) {
 		__set_bit(INPUT_PROP_DIRECT, priv->input->propbit);
+		INIT_LIST_HEAD(&priv->touch_overlay);
+		error = touch_overlay_map(&priv->touch_overlay, priv->input);
+		if (error)
+			return error;
+	}
 
 	priv->input->keycode = priv->keycode;
 	priv->input->keycodesize = sizeof(priv->keycode[0]);
@@ -191,15 +203,31 @@ static void cst836u_report_touch(struct cst816x_priv *priv)
 	 * is still nonzero. Use the count to determine contact state.
 	 */
 	if (report[2] & GENMASK(3, 0)) {
-		unsigned int x = get_unaligned_be16(report + 3) & GENMASK(11, 0);
-		unsigned int y = get_unaligned_be16(report + 5) & GENMASK(11, 0);
+		struct input_mt_pos pos = {
+			.x = get_unaligned_be16(report + 3) & GENMASK(11, 0),
+			.y = get_unaligned_be16(report + 5) & GENMASK(11, 0),
+		};
 
-		if (x > priv->prop.max_x || y > priv->prop.max_y)
+		if (priv->key_contact)
 			return;
 
-		touchscreen_report_pos(priv->input, &priv->prop, x, y, false);
-		input_report_key(priv->input, BTN_TOUCH, 1);
+		if (pos.x > priv->prop.max_x || pos.y > priv->prop.max_y) {
+			/* A drag that starts on the display stays a touch. */
+			if (test_bit(BTN_TOUCH, priv->input->key) ||
+			    !touch_overlay_process_contact(&priv->touch_overlay,
+							   priv->input, &pos, 0))
+				return;
+			priv->key_contact = true;
+		} else {
+			touchscreen_report_pos(priv->input, &priv->prop,
+					       pos.x, pos.y, false);
+			input_report_key(priv->input, BTN_TOUCH, 1);
+		}
 	} else {
+		if (priv->key_contact) {
+			touch_overlay_sync_frame(&priv->touch_overlay, priv->input);
+			priv->key_contact = false;
+		}
 		input_report_key(priv->input, BTN_TOUCH, 0);
 	}
 
