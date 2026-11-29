@@ -15,6 +15,7 @@ obj-$(CONFIG_HALTPOLL_CPUIDLE)		  += cpuidle-haltpoll.o
 
 ##################################################################################
 # ARM SoC drivers
+obj-$(CONFIG_ARM_MT6572_CPUIDLE) += cpuidle-mt6572.o
 obj-$(CONFIG_ARM_MT6580_CPUIDLE) += cpuidle-mt6580.o
 obj-$(CONFIG_ARM_MVEBU_V7_CPUIDLE) += cpuidle-mvebu-v7.o
 obj-$(CONFIG_ARM_BIG_LITTLE_CPUIDLE)	+= cpuidle-big_little.o

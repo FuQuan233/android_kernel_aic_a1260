@@ -28,6 +28,7 @@ properties:
           - const: mediatek,mt8188-efuse
           - const: mediatek,mt8186-efuse
       - const: mediatek,mt8186-efuse
+      - const: mediatek,mt6572-efuse
 
       - items:
           - enum:

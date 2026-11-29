@@ -14,6 +14,7 @@
 
 struct mtk_efuse_pdata {
 	bool uses_post_processing;
+	bool aligned_reads;
 };
 
 struct mtk_efuse_priv {
@@ -30,6 +31,26 @@ static int mtk_reg_read(void *context,
 
 	for (i = 0; i < bytes; i++, val++)
 		*val = readb(addr + i);
+
+	return 0;
+}
+
+static int mtk_reg_read_aligned(void *context, unsigned int reg,
+				void *data, size_t bytes)
+{
+	struct mtk_efuse_priv *priv = context;
+	u8 *val = data;
+
+	while (bytes) {
+		unsigned int shift = reg & 3;
+		u32 word = readl(priv->base + (reg & ~3U));
+
+		do {
+			*val++ = word >> (shift * 8);
+			reg++;
+			bytes--;
+		} while (++shift < 4 && bytes);
+	}
 
 	return 0;
 }
@@ -82,7 +103,7 @@ static int mtk_efuse_probe(struct platform_device *pdev)
 	econfig.add_legacy_fixed_of_cells = true;
 	econfig.stride = 1;
 	econfig.word_size = 1;
-	econfig.reg_read = mtk_reg_read;
+	econfig.reg_read = pdata->aligned_reads ? mtk_reg_read_aligned : mtk_reg_read;
 	econfig.size = resource_size(res);
 	econfig.priv = priv;
 	econfig.dev = dev;
@@ -105,11 +126,16 @@ static const struct mtk_efuse_pdata mtk_mt8186_efuse_pdata = {
 	.uses_post_processing = true,
 };
 
+static const struct mtk_efuse_pdata mtk_mt6572_efuse_pdata = {
+	.aligned_reads = true,
+};
+
 static const struct mtk_efuse_pdata mtk_efuse_pdata = {
 	.uses_post_processing = false,
 };
 
 static const struct of_device_id mtk_efuse_of_match[] = {
+	{ .compatible = "mediatek,mt6572-efuse", .data = &mtk_mt6572_efuse_pdata },
 	{ .compatible = "mediatek,mt8173-efuse", .data = &mtk_efuse_pdata },
 	{ .compatible = "mediatek,mt8186-efuse", .data = &mtk_mt8186_efuse_pdata },
 	{ .compatible = "mediatek,efuse", .data = &mtk_efuse_pdata },

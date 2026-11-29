@@ -7,6 +7,7 @@
  *         Louis Yu <louis.yu@mediatek.com>
  */
 
+#include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
@@ -184,6 +185,7 @@ enum mtk_thermal_version {
 	MTK_THERMAL_V1 = 1,
 	MTK_THERMAL_V2,
 	MTK_THERMAL_V3,
+	MTK_THERMAL_MT6572,
 };
 
 /* MT2701 thermal sensors */
@@ -549,6 +551,21 @@ static const struct mtk_thermal_data mt2701_thermal_data = {
 	.version = MTK_THERMAL_V1,
 };
 
+static const struct mtk_thermal_data mt6572_thermal_data = {
+	.auxadc_channel = 11,
+	.num_banks = 1,
+	.num_sensors = 1,
+	.cali_val = 165,
+	.num_controller = 1,
+	.controller_offset = mt2701_tc_offset,
+	.bank_data = { { .num_sensors = 1, .sensors = mt2701_bank_data } },
+	.msr = mt2701_msr,
+	.adcpnp = mt2701_adcpnp,
+	.version = MTK_THERMAL_MT6572,
+	.apmixed_buffer_ctl_reg = APMIXED_SYS_TS_CON0,
+	.apmixed_buffer_ctl_mask = ~GENMASK(7, 6),
+};
+
 /* MT6580 uses three MCU sensors (mux 0/1/2), not the MT2701 ABB mux. */
 static const int mt6580_mux_values[] = { 0, 1, 2 };
 static const struct mtk_thermal_data mt6580_thermal_data = {
@@ -725,6 +742,22 @@ static const struct mtk_thermal_data mt7986_thermal_data = {
 static bool mtk_thermal_temp_is_valid(int temp)
 {
 	return (temp >= MT8173_TEMP_MIN) && (temp <= MT8173_TEMP_MAX);
+}
+
+static int raw_to_mcelsius_mt6572(struct mtk_thermal *mt, int sensno, s32 raw)
+{
+	int gain = 4096 + mt->adc_ge - 512;
+	int slope = mt->conf->cali_val + mt->o_slope;
+	int scaled, offset;
+
+	raw &= GENMASK(11, 0);
+	if (!raw)
+		return THERMAL_TEMP_INVALID;
+
+	/* Retain the BSP's two divisions and its intermediate rounding. */
+	scaled = (100000 * 1000 * 15) / (gain * 18);
+	offset = -(mt->vts[sensno] + 3350) * 15 * 10000 / (gain * 18);
+	return mt->degc_cali * 500 - offset * 10000 / slope - scaled * raw / slope;
 }
 
 /* Preserve the MT6580 BSP calibration's integer rounding and ADC offset. */
@@ -905,6 +938,8 @@ static int mtk_read_temp(struct thermal_zone_device *tz, int *temperature)
 		mtk_thermal_put_bank(bank);
 	}
 
+	if (mt->conf->version == MTK_THERMAL_MT6572 && tempmax == THERMAL_TEMP_INVALID)
+		return -EAGAIN;
 	*temperature = tempmax;
 
 	return 0;
@@ -920,6 +955,7 @@ static void mtk_thermal_init_bank(struct mtk_thermal *mt, int num,
 {
 	struct mtk_thermal_bank *bank = &mt->banks[num];
 	const struct mtk_thermal_data *conf = mt->conf;
+	bool mt6572 = conf->version == MTK_THERMAL_MT6572;
 	int i;
 
 	int offset = mt->conf->controller_offset[ctrl_id];
@@ -930,26 +966,31 @@ static void mtk_thermal_init_bank(struct mtk_thermal *mt, int num,
 
 	mtk_thermal_get_bank(bank);
 
-	/* bus clock 66M counting unit is 12 * 15.15ns * 256 = 46.540us */
-	writel(TEMP_MONCTL1_PERIOD_UNIT(12), controller_base + TEMP_MONCTL1);
+	if (mt6572) {
+		writel(0x3ff, controller_base + TEMP_MONCTL1);
+		writel(0x03ff0000, controller_base + TEMP_MONCTL2);
+		writel(0x00e00000, controller_base + TEMP_AHBPOLL);
+		writel(0x000e0000, controller_base + TEMP_AHBTO);
+	} else {
+		/* Bus clock 66M counting unit is 12 * 15.15ns * 256 = 46.540us. */
+		writel(TEMP_MONCTL1_PERIOD_UNIT(12), controller_base + TEMP_MONCTL1);
 
-	/*
-	 * filt interval is 1 * 46.540us = 46.54us,
-	 * sen interval is 429 * 46.540us = 19.96ms
-	 */
-	writel(TEMP_MONCTL2_FILTER_INTERVAL(1) |
-			TEMP_MONCTL2_SENSOR_INTERVAL(429),
-			controller_base + TEMP_MONCTL2);
+		/*
+		 * filt interval is 1 * 46.540us = 46.54us,
+		 * sen interval is 429 * 46.540us = 19.96ms
+		 */
+		writel(TEMP_MONCTL2_FILTER_INTERVAL(1) |
+		       TEMP_MONCTL2_SENSOR_INTERVAL(429),
+		       controller_base + TEMP_MONCTL2);
 
-	/* poll is set to 10u */
-	writel(TEMP_AHBPOLL_ADC_POLL_INTERVAL(768),
-	       controller_base + TEMP_AHBPOLL);
+		/* Poll every 10us, and set the AHB polling timeout. */
+		writel(TEMP_AHBPOLL_ADC_POLL_INTERVAL(768), controller_base + TEMP_AHBPOLL);
+
+		writel(0xffffffff, controller_base + TEMP_AHBTO);
+	}
 
 	/* temperature sampling control, 1 sample */
 	writel(0x0, controller_base + TEMP_MSRCTL0);
-
-	/* exceed this polling time, IRQ would be inserted */
-	writel(0xffffffff, controller_base + TEMP_AHBTO);
 
 	/* number of interrupts per event, 1 is enough */
 	writel(0x0, controller_base + TEMP_MONIDET0);
@@ -974,7 +1015,12 @@ static void mtk_thermal_init_bank(struct mtk_thermal *mt, int num,
 	writel(auxadc_phys_base + AUXADC_CON1_CLR_V,
 	       controller_base + TEMP_ADCMUXADDR);
 
-	if (mt->conf->version == MTK_THERMAL_V1) {
+	if (mt6572) {
+		writel(apmixed_phys_base + APMIXED_SYS_TS_CON0,
+		       controller_base + TEMP_PNPMUXADDR);
+		writel(readl(mt->apmixed_base + APMIXED_SYS_TS_CON0),
+		       controller_base + TEMP_ADCPNP0);
+	} else if (mt->conf->version == MTK_THERMAL_V1) {
 		/* AHB address for pnp sensor mux selection */
 		writel(apmixed_phys_base + APMIXED_SYS_TS_CON1,
 		       controller_base + TEMP_PNPMUXADDR);
@@ -1009,9 +1055,10 @@ static void mtk_thermal_init_bank(struct mtk_thermal *mt, int num,
 	writel(TEMP_ADCWRITECTRL_ADC_MUX_WRITE,
 		controller_base + TEMP_ADCWRITECTRL);
 
-	for (i = 0; i < conf->bank_data[num].num_sensors; i++)
-		writel(conf->sensor_mux_values[conf->bank_data[num].sensors[i]],
-		       mt->thermal_base + conf->adcpnp[i]);
+	if (!mt6572)
+		for (i = 0; i < conf->bank_data[num].num_sensors; i++)
+			writel(conf->sensor_mux_values[conf->bank_data[num].sensors[i]],
+			       mt->thermal_base + conf->adcpnp[i]);
 
 	writel((1 << conf->bank_data[num].num_sensors) - 1,
 	       controller_base + TEMP_MONCTL0);
@@ -1031,6 +1078,31 @@ static u64 of_get_phys_base(struct device_node *np)
 		return OF_BAD_ADDR;
 
 	return res.start;
+}
+
+static int mtk_thermal_extract_efuse_mt6572(struct mtk_thermal *mt, const u32 *buf)
+{
+	u32 cal0 = le32_to_cpu((__force __le32)buf[0]);
+	u32 cal1 = le32_to_cpu((__force __le32)buf[1]);
+	unsigned int version = FIELD_GET(GENMASK(13, 10), cal1);
+
+	if (!version && (cal1 & BIT(31)))
+		mt->adc_oe = FIELD_GET(GENMASK(25, 16), cal1);
+	else if (version == 1 && (cal1 & BIT(24)))
+		mt->adc_oe = FIELD_GET(GENMASK(23, 14), cal1);
+	else
+		return -EINVAL;
+
+	mt->adc_ge = FIELD_GET(GENMASK(9, 0), cal1);
+	mt->vts[0] = FIELD_GET(GENMASK(24, 16), cal0);
+	mt->degc_cali = FIELD_GET(GENMASK(15, 10), cal0);
+	if (cal0 & BIT(9)) {
+		mt->o_slope = FIELD_GET(GENMASK(31, 26), cal0);
+		if (cal0 & BIT(25))
+			mt->o_slope = -mt->o_slope;
+	}
+
+	return 0;
 }
 
 static int mtk_thermal_extract_efuse_v1(struct mtk_thermal *mt, u32 *buf)
@@ -1150,13 +1222,16 @@ static int mtk_thermal_get_calibration_data(struct device *dev,
 	if (IS_ERR(buf))
 		return PTR_ERR(buf);
 
-	if (len < 3 * sizeof(u32)) {
+	if (len < (mt->conf->version == MTK_THERMAL_MT6572 ? 2 : 3) * sizeof(u32)) {
 		dev_warn(dev, "invalid calibration data\n");
 		ret = -EINVAL;
 		goto out;
 	}
 
 	switch (mt->conf->version) {
+	case MTK_THERMAL_MT6572:
+		ret = mtk_thermal_extract_efuse_mt6572(mt, buf);
+		break;
 	case MTK_THERMAL_V1:
 		ret = mtk_thermal_extract_efuse_v1(mt, buf);
 		break;
@@ -1183,6 +1258,7 @@ out:
 }
 
 static const struct of_device_id mtk_thermal_of_match[] = {
+	{ .compatible = "mediatek,mt6572-thermal", .data = &mt6572_thermal_data },
 	{ .compatible = "mediatek,mt6580-thermal", .data = &mt6580_thermal_data },
 	{
 		.compatible = "mediatek,mt8173-thermal",
@@ -1260,6 +1336,12 @@ static int mtk_thermal_suspend(struct device *dev)
 	u32 status;
 	int ret;
 
+	if (mt->conf->version == MTK_THERMAL_MT6572) {
+		writel(0, mt->thermal_base + TEMP_MONCTL0);
+		writel(readl(mt->apmixed_base + APMIXED_SYS_TS_CON0) | GENMASK(7, 6),
+		       mt->apmixed_base + APMIXED_SYS_TS_CON0);
+		return 0;
+	}
 	if (!mt->conf->mt6580)
 		return 0;
 	/* Pause the AHB master before switching off the sensor buffer. */
@@ -1284,6 +1366,10 @@ static int mtk_thermal_resume(struct device *dev)
 
 	if (mt->conf->mt6580)
 		mt6580_thermal_start(mt);
+	else if (mt->conf->version == MTK_THERMAL_MT6572) {
+		mtk_thermal_turn_on_buffer(mt, mt->apmixed_base);
+		mtk_thermal_init_bank(mt, 0, mt->apmixed_phys_base, mt->auxadc_phys_base, 0);
+	}
 	return 0;
 }
 
@@ -1375,10 +1461,13 @@ static int mtk_thermal_probe(struct platform_device *pdev)
 
 	mtk_thermal_turn_on_buffer(mt, apmixed_base);
 
-	if (mt->conf->version != MTK_THERMAL_V1)
+	if (mt->conf->version != MTK_THERMAL_V1 &&
+	    mt->conf->version != MTK_THERMAL_MT6572)
 		mtk_thermal_release_periodic_ts(mt, auxadc_base);
 
-	if (mt->conf->mt6580)
+	if (mt->conf->version == MTK_THERMAL_MT6572)
+		mt->raw_to_mcelsius = raw_to_mcelsius_mt6572;
+	else if (mt->conf->mt6580)
 		mt->raw_to_mcelsius = raw_to_mcelsius_mt6580;
 	else if (mt->conf->version == MTK_THERMAL_V1)
 		mt->raw_to_mcelsius = raw_to_mcelsius_v1;

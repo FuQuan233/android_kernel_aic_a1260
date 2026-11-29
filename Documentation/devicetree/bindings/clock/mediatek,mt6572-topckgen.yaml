@@ -35,6 +35,18 @@ properties:
   "#clock-cells":
     const: 1
 
+  mediatek,apmixedsys:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The ARMPLL register block for the CPU clock.
+
+  mediatek,infracfg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The infrastructure register block containing the CPU mux.
+
+dependentRequired:
+  mediatek,apmixedsys: [mediatek,infracfg]
+  mediatek,infracfg: [mediatek,apmixedsys]
+
 required:
   - compatible
   - reg

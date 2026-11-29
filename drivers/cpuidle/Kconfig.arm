@@ -2,6 +2,12 @@
 #
 # ARM CPU Idle drivers
 #
+config ARM_MT6572_CPUIDLE
+	bool "CPU idle driver for MediaTek MT6572"
+	depends on ARCH_MEDIATEK && ARM
+	help
+	  Register the Cortex-A7 WFI idle state for MediaTek MT6572 devices.
+
 config ARM_MT6580_CPUIDLE
 	bool "CPU idle driver for MediaTek MT6580"
 	depends on ARCH_MEDIATEK && ARM

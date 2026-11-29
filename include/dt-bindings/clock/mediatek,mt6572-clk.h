@@ -19,5 +19,8 @@
 #define CLK_TOP_UNIVPLL_D6	74
 #define CLK_TOP_AUDIO		75
 #define CLK_TOP_MEMSLP_DLYER	76
+#define CLK_TOP_THERM		77
+#define CLK_TOP_AUXADC		78
+#define CLK_TOP_CPU		79
 
 #endif
