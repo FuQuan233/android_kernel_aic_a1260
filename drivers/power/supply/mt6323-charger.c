@@ -64,6 +64,12 @@
 #define Z1_CHARGE_MAX_TEMP	400
 #define Z1_PRECHARGE_MIN_MV	2900
 #define Z1_PRECHARGE_MAX_MV	3400
+#define Z1_RECHARGE_MV		4100
+#define Z1_CHARGE_TAPER_MV	4180
+#define Z1_CHARGE_TAPER_MA	70
+#define Z1_CHARGE_TAPER_SEC	60
+#define Z1_CHARGE_TAPER_SAMPLES	8
+#define Z1_CHARGE_SENSE_MOHM	200
 #define MT6323_GAUGE_PERIOD_SEC	10
 
 struct mt6323_battery_sample {
@@ -83,6 +89,10 @@ struct mt6323_charger {
 	struct mt6323_gauge gauge;
 	struct mt6323_battery_sample sample;
 	time64_t battery_poll;
+	time64_t taper_since;
+	int taper_vbat_sum;
+	int taper_current_sum;
+	unsigned int taper_samples;
 	int irq;
 	int battery_status;
 	enum power_supply_charge_type charge_type;
@@ -238,7 +248,7 @@ static int mt6323_charger_check(struct mt6323_charger *chg,
 		sample->voltage_mv = sum / 5;
 	}
 	sample->valid = sample->voltage_mv >= 2500 && sample->voltage_mv <= 4500;
-	if (!chg->online || (input & MT6323_VCDT_HV_DET))
+	if (!sample->valid || !chg->online || (input & MT6323_VCDT_HV_DET))
 		return 0;
 
 	ret = regmap_read(chg->map, MT6323_CHR_CON6, &ov);
@@ -253,12 +263,69 @@ static int mt6323_charger_check(struct mt6323_charger *chg,
 	if (temp < Z1_CHARGE_MIN_TEMP || temp > Z1_CHARGE_MAX_TEMP)
 		return 0;
 
-	if (sample->voltage_mv >= 4200)
-		chg->full = true;
-	else if (sample->voltage_mv <= 4100)
-		chg->full = false;
+	return sample->voltage_mv >= Z1_PRECHARGE_MIN_MV;
+}
 
-	return sample->voltage_mv >= Z1_PRECHARGE_MIN_MV && !chg->full;
+static void mt6323_charger_reset_taper(struct mt6323_charger *chg)
+{
+	chg->taper_since = 0;
+	chg->taper_vbat_sum = 0;
+	chg->taper_current_sum = 0;
+	chg->taper_samples = 0;
+}
+
+static bool mt6323_charger_full(struct mt6323_charger *chg, int mv,
+			       time64_t now)
+{
+	int isense_mv, current_ma;
+
+	if (mv <= Z1_RECHARGE_MV)
+		chg->full = false;
+	if (chg->full)
+		return true;
+
+	if (mv <= Z1_RECHARGE_MV ||
+	    chg->charge_type != POWER_SUPPLY_CHARGE_TYPE_STANDARD)
+		goto reset;
+
+	/* The BSP measures charge current across the 200 mOhm shunt. */
+	isense_mv = mt6323_adc_read(chg->map, 6, MT6323_AUXADC_ADC1, 4);
+	if (isense_mv < 2500 || isense_mv > 4500)
+		goto reset;
+	current_ma = (isense_mv - mv) * 1000 / Z1_CHARGE_SENSE_MOHM;
+
+	/* Load can change between the two ADC conversions. Average both values
+	 * before testing whether the charger is in the CV taper.
+	 */
+	chg->taper_vbat_sum += mv;
+	chg->taper_current_sum += current_ma;
+	if (++chg->taper_samples < Z1_CHARGE_TAPER_SAMPLES)
+		return false;
+	mv = chg->taper_vbat_sum / Z1_CHARGE_TAPER_SAMPLES;
+	current_ma = chg->taper_current_sum / Z1_CHARGE_TAPER_SAMPLES;
+	chg->taper_vbat_sum = 0;
+	chg->taper_current_sum = 0;
+	chg->taper_samples = 0;
+	dev_dbg(chg->dev, "charge taper: VBAT %d mV, %d mA\n", mv, current_ma);
+
+	/* Retain the 4.2 V hardware CV limit and require a sustained taper. */
+	if (mv < Z1_CHARGE_TAPER_MV || current_ma < -20 ||
+	    current_ma > Z1_CHARGE_TAPER_MA)
+		goto reset;
+	if (!chg->taper_since)
+		chg->taper_since = now;
+	if (now - chg->taper_since < Z1_CHARGE_TAPER_SEC)
+		return false;
+
+	chg->taper_since = 0;
+	chg->full = true;
+	dev_info(chg->dev, "charge complete after taper: %d mV, %d mA\n",
+		 mv, current_ma);
+	return true;
+
+reset:
+	mt6323_charger_reset_taper(chg);
+	return false;
 }
 
 static int mt6323_battery_status(struct mt6323_charger *chg, bool present)
@@ -319,6 +386,10 @@ static void mt6323_charger_work(struct work_struct *work)
 	int ret, current_ma = 0;
 
 	ret = mt6323_charger_check(chg, &sample, sample_due);
+	if (ret <= 0)
+		mt6323_charger_reset_taper(chg);
+	else if (mt6323_charger_full(chg, sample.voltage_mv, now))
+		ret = 0;
 	/* Once voltage recovers, keep the regular limit for this connection. */
 	if (!chg->online || sample.voltage_mv > Z1_PRECHARGE_MAX_MV)
 		WRITE_ONCE(chg->firmware_charge, false);
@@ -342,8 +413,10 @@ static void mt6323_charger_work(struct work_struct *work)
 	} else if (old_type != POWER_SUPPLY_CHARGE_TYPE_NONE || had_firmware_charge || ret < 0) {
 		mt6323_charger_disable(chg);
 	}
-	if (ret < 0)
+	if (ret < 0) {
+		mt6323_charger_reset_taper(chg);
 		dev_warn_ratelimited(chg->dev, "charger handling failed: %d\n", ret);
+	}
 	if (old_type != chg->charge_type || had_firmware_charge != chg->firmware_charge)
 		dev_info(chg->dev, "charge current limit %d mA (battery %d mV)\n",
 			 current_ma, sample.voltage_mv);

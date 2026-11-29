@@ -115,16 +115,28 @@ static void mt6323_gauge_update(struct mt6323_gauge *gauge, time64_t now,
 	int dod, resistance, current_01ma, corrected_mv, i;
 
 	mt6323_gauge_build_curve(gauge, temp / 10);
-	if (!gauge->ready || full) {
+	if (!gauge->ready) {
 		/* Discard a retained OCV that disagrees with the live cell voltage. */
 		mt6323_gauge_lookup(gauge, abs(ocv - mv) <= 90 ? ocv : mv, &dod, &resistance);
-		gauge->initial_dod = full ? 0 : dod;
+		gauge->initial_dod = dod;
 		gauge->observer_mv = mt6323_gauge_ocv(gauge, gauge->initial_dod);
-		gauge->capacity = full ? 100 : clamp(100 - dod, 1, 99);
+		gauge->capacity = clamp(100 - dod, 1, 99);
 		gauge->tracked = now;
 		gauge->charge_01mas = 0;
 		gauge->sampled = now;
 		gauge->ready = true;
+		return;
+	}
+	if (full) {
+		gauge->sampled = now;
+		/* Follow the BSP's 10-second full-charge UI tracking. */
+		if (now - gauge->tracked < 10)
+			return;
+		gauge->tracked = now;
+		gauge->capacity = min(gauge->capacity + 1, 100);
+		gauge->initial_dod = 100 - gauge->capacity;
+		gauge->observer_mv = mt6323_gauge_ocv(gauge, gauge->initial_dod);
+		gauge->charge_01mas = 0;
 		return;
 	}
 
