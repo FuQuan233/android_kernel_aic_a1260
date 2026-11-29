@@ -112,8 +112,10 @@
 #define U3P_U2PHYDTM1		0x06C
 #define P2C_RG_UART_EN			BIT(16)
 #define P2C_FORCE_IDDIG		BIT(9)
+#define P2C_FORCE_SESSION_STATE	GENMASK(13, 10)
 #define P2C_RG_VBUSVALID		BIT(5)
 #define P2C_RG_SESSEND			BIT(4)
+#define P2C_RG_BVALID		BIT(3)
 #define P2C_RG_AVALID			BIT(2)
 #define P2C_RG_IDDIG			BIT(1)
 
@@ -283,6 +285,7 @@ enum mtk_phy_version {
  * @sw_efuse_supported:       Switches off eFuse auto-load from PHY and applies values
  *                            read from different nvmem (usually different eFuse array)
  *                            that is pointed at in the device tree node for this PHY
+ * @force_usb2_device_session: Use software session signals for MT6572 peripheral mode
  * @slew_ref_clk_mhz:         Default reference clock (in MHz) for slew rate calibration
  * @slew_rate_coefficient:    Coefficient for slew rate calibration
  * @version:                  PHY IP Version
@@ -291,6 +294,7 @@ struct mtk_phy_pdata {
 	bool avoid_rx_sen_degradation;
 	bool sw_pll_48m_to_26m;
 	bool sw_efuse_supported;
+	bool force_usb2_device_session;
 	u8 slew_ref_clock_mhz;
 	u8 slew_rate_coefficient;
 	enum mtk_phy_version version;
@@ -878,6 +882,10 @@ static void u2_phy_instance_power_on(struct mtk_tphy *tphy,
 
 	mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_RG_SESSEND);
 
+	if (tphy->pdata->force_usb2_device_session &&
+	    phy_get_mode(instance->phy) == PHY_MODE_USB_DEVICE)
+		mtk_phy_set_bits(com + U3P_U2PHYDTM1, P2C_RG_BVALID);
+
 	if (tphy->pdata->avoid_rx_sen_degradation && index) {
 		mtk_phy_set_bits(com + U3D_U2PHYDCR0, P2C_RG_SIF_U2PLL_FORCE_ON);
 
@@ -900,6 +908,9 @@ static void u2_phy_instance_power_off(struct mtk_tphy *tphy,
 
 	mtk_phy_set_bits(com + U3P_U2PHYDTM1, P2C_RG_SESSEND);
 
+	if (tphy->pdata->force_usb2_device_session)
+		mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_RG_BVALID);
+
 	if (tphy->pdata->avoid_rx_sen_degradation && index) {
 		mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_RG_SUSPENDM | P2C_FORCE_SUSPENDM);
 
@@ -921,6 +932,9 @@ static void u2_phy_instance_exit(struct mtk_tphy *tphy,
 
 		mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_FORCE_SUSPENDM);
 	}
+
+	if (tphy->pdata->force_usb2_device_session)
+		mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_FORCE_SESSION_STATE);
 }
 
 static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
@@ -931,9 +945,22 @@ static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
 	u32 tmp;
 
 	tmp = readl(u2_banks->com + U3P_U2PHYDTM1);
+	if (tphy->pdata->force_usb2_device_session)
+		tmp &= ~(P2C_FORCE_SESSION_STATE | P2C_RG_BVALID);
+
 	switch (mode) {
 	case PHY_MODE_USB_DEVICE:
 		tmp |= P2C_FORCE_IDDIG | P2C_RG_IDDIG;
+		/*
+		 * The MT6572 BSP drives the session inputs in peripheral mode.
+		 * The comparator can report no session across a warm reset
+		 * even while the PMIC detects a powered cable.
+		 */
+		if (tphy->pdata->force_usb2_device_session) {
+			tmp &= ~P2C_RG_SESSEND;
+			tmp |= P2C_FORCE_SESSION_STATE | P2C_RG_VBUSVALID |
+			       P2C_RG_AVALID | P2C_RG_BVALID;
+		}
 		break;
 	case PHY_MODE_USB_HOST:
 		tmp |= P2C_FORCE_IDDIG;
@@ -1538,6 +1565,13 @@ static const struct mtk_phy_pdata tphy_v3_pdata = {
 	.version = MTK_PHY_V3,
 };
 
+static const struct mtk_phy_pdata mt6572_pdata = {
+	.force_usb2_device_session = true,
+	.slew_ref_clock_mhz = 26,
+	.slew_rate_coefficient = 28,
+	.version = MTK_PHY_V1,
+};
+
 static const struct mtk_phy_pdata mt8173_pdata = {
 	.avoid_rx_sen_degradation = true,
 	.slew_ref_clock_mhz = 26,
@@ -1552,6 +1586,7 @@ static const struct mtk_phy_pdata mt8195_pdata = {
 };
 
 static const struct of_device_id mtk_tphy_id_table[] = {
+	{ .compatible = "mediatek,mt6572-tphy", .data = &mt6572_pdata },
 	{ .compatible = "mediatek,mt2701-u3phy", .data = &tphy_v1_pdata },
 	{ .compatible = "mediatek,mt2712-u3phy", .data = &tphy_v2_pdata },
 	{ .compatible = "mediatek,mt8173-u3phy", .data = &mt8173_pdata },

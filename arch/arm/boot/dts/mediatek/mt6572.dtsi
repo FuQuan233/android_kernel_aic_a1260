@@ -228,7 +228,7 @@
 		};
 
 		u2phy: t-phy@11110000 {
-			compatible = "mediatek,mt2701-tphy", "mediatek,generic-tphy-v1";
+			compatible = "mediatek,mt6572-tphy", "mediatek,generic-tphy-v1";
 			reg = <0x11110000 0x700>;
 			#address-cells = <1>;
 			#size-cells = <1>;
