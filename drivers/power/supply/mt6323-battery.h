@@ -10,15 +10,22 @@
 
 #include "mt6323-battery-profile.h"
 
+#define MT6323_GAUGE_PERIOD_SEC	10
+#define MT6323_D5_PERIOD_SEC	60
+#define MT6323_EMPTY_MV		3400
+
 struct mt6323_gauge {
 	struct mt6323_profile_point curve[MT6323_PROFILE_SIZE];
 	time64_t sampled;
 	time64_t tracked;
+	time64_t ui_tracked;
 	s64 charge_01mas;
 	int profile_temp;
 	int qmax_mah;
 	int initial_dod;
-	int observer_mv;
+	int counter_mv;
+	int compensated_mv;
+	int d5;
 	int capacity;
 	bool ready;
 };
@@ -109,64 +116,130 @@ static int mt6323_gauge_ocv(const struct mt6323_gauge *gauge, int dod)
 	return p[MT6323_PROFILE_SIZE - 1].mv;
 }
 
-static void mt6323_gauge_update(struct mt6323_gauge *gauge, time64_t now,
-				int mv, int ocv, int temp, bool charging, bool full)
+static void mt6323_gauge_reset(struct mt6323_gauge *gauge, int dod)
 {
-	int dod, resistance, current_01ma, corrected_mv, i;
+	gauge->initial_dod = dod;
+	gauge->counter_mv = mt6323_gauge_ocv(gauge, dod);
+	gauge->compensated_mv = gauge->counter_mv;
+	gauge->charge_01mas = 0;
+}
 
+static void mt6323_gauge_seed(struct mt6323_gauge *gauge, time64_t now,
+			      int mv, int ocv, int temp, int rtc_soc)
+{
+	int dod, live_dod, resistance;
+
+	gauge->ready = false;
 	mt6323_gauge_build_curve(gauge, temp / 10);
-	if (!gauge->ready) {
-		/* Discard a retained OCV that disagrees with the live cell voltage. */
-		mt6323_gauge_lookup(gauge, abs(ocv - mv) <= 90 ? ocv : mv, &dod, &resistance);
-		gauge->initial_dod = dod;
-		gauge->observer_mv = mt6323_gauge_ocv(gauge, gauge->initial_dod);
-		gauge->capacity = clamp(100 - dod, 1, 99);
-		gauge->tracked = now;
-		gauge->charge_01mas = 0;
-		gauge->sampled = now;
-		gauge->ready = true;
-		return;
-	}
-	if (full) {
-		gauge->sampled = now;
-		/* Follow the BSP's 10-second full-charge UI tracking. */
-		if (now - gauge->tracked < 10)
-			return;
-		gauge->tracked = now;
-		gauge->capacity = min(gauge->capacity + 1, 100);
-		gauge->initial_dod = 100 - gauge->capacity;
-		gauge->observer_mv = mt6323_gauge_ocv(gauge, gauge->initial_dod);
-		gauge->charge_01mas = 0;
-		return;
-	}
+	mt6323_gauge_lookup(gauge, mv, &live_dod, &resistance);
+	mt6323_gauge_lookup(gauge, ocv, &dod, &resistance);
+	/* Reject the PMIC's stale wakeup reading and false 100% readings. */
+	if (abs(ocv - mv) > 90 || abs(dod - live_dod) > 30 ||
+	    (!dod && live_dod > 10))
+		dod = live_dod;
+	if (rtc_soc > 0 && rtc_soc <= 100 && mv > MT6323_EMPTY_MV &&
+	    abs(100 - rtc_soc - dod) < 40 && (rtc_soc < 100 || live_dod <= 10))
+		dod = 100 - rtc_soc;
 
-	/* The BSP's D2 observer integrates (OCV - VBAT) / R. Keep fractional
-	 * charge across samples so a low load does not round down to zero.
-	 */
-	mt6323_gauge_lookup(gauge, gauge->observer_mv, &dod, &resistance);
-	current_01ma = (gauge->observer_mv - mv) * 10000 / resistance;
-	gauge->charge_01mas += (s64)current_01ma * min_t(time64_t, now - gauge->sampled, 60);
+	mt6323_gauge_reset(gauge, dod);
+	gauge->d5 = dod;
+	gauge->capacity = clamp(100 - dod, 1, rtc_soc == 100 && !dod ? 100 : 99);
+	gauge->tracked = now;
+	gauge->ui_tracked = now;
+	gauge->sampled = now;
+	gauge->ready = true;
+}
+
+static void mt6323_gauge_integrate(struct mt6323_gauge *gauge, int current_01ma,
+				  time64_t elapsed)
+{
+	int dod;
+
+	/* Keep fractional charge across polls and short suspends. */
+	gauge->charge_01mas += (s64)current_01ma * elapsed;
 	gauge->charge_01mas = clamp_t(s64, gauge->charge_01mas,
 				      (s64)-gauge->initial_dod * gauge->qmax_mah * 360,
 				      (s64)(100 - gauge->initial_dod) * gauge->qmax_mah * 360);
-	gauge->sampled = now;
 	dod = gauge->initial_dod + div_s64(gauge->charge_01mas, gauge->qmax_mah * 360);
-	gauge->observer_mv = mt6323_gauge_ocv(gauge, dod);
+	gauge->counter_mv = mt6323_gauge_ocv(gauge, dod);
+}
 
-	/* Use the BSP's iterative impedance correction and D5 rate limit. */
-	corrected_mv = mv;
-	for (i = 0; i < 6; i++) {
-		mt6323_gauge_lookup(gauge, corrected_mv, &dod, &resistance);
-		corrected_mv = mv + DIV_ROUND_CLOSEST(current_01ma * resistance, 10000);
-	}
-	mt6323_gauge_lookup(gauge, corrected_mv, &dod, &resistance);
-	if (now - gauge->tracked < 60)
+static void mt6323_gauge_update(struct mt6323_gauge *gauge, time64_t now,
+			       int mv, int temp, bool online, bool charging, bool full)
+{
+	time64_t elapsed = min_t(time64_t, now - gauge->sampled, 60);
+	int dod, resistance, counter_current, compensated_current, target, i;
+
+	gauge->sampled = now;
+	mt6323_gauge_build_curve(gauge, temp / 10);
+	if (full) {
+		if (now - gauge->ui_tracked >= MT6323_GAUGE_PERIOD_SEC) {
+			gauge->ui_tracked = now;
+			gauge->capacity = min(gauge->capacity + 1, 100);
+			gauge->d5 = 100 - gauge->capacity;
+			mt6323_gauge_reset(gauge, gauge->d5);
+		}
 		return;
-	gauge->tracked = now;
-	if (charging && current_01ma < 0 && gauge->capacity < min(100 - dod, 99))
-		gauge->capacity++;
-	else if (!charging && current_01ma >= 0 && gauge->capacity > max(100 - dod, 1))
-		gauge->capacity--;
+	}
+
+	/* D2 integrates the inferred current. D3 compensates the loaded VBAT
+	 * using that current, and feeds back a second current estimate for D5.
+	 */
+	mt6323_gauge_lookup(gauge, gauge->counter_mv, &dod, &resistance);
+	counter_current = (gauge->counter_mv - mv) * 10000 / resistance;
+	mt6323_gauge_lookup(gauge, gauge->compensated_mv, &dod, &resistance);
+	compensated_current = (gauge->compensated_mv - mv) * 10000 / resistance;
+	mt6323_gauge_integrate(gauge, charging ? counter_current : max(counter_current, 0),
+			       elapsed);
+	gauge->compensated_mv = mv;
+	for (i = 0; i < 6; i++) {
+		mt6323_gauge_lookup(gauge, gauge->compensated_mv, &dod, &resistance);
+		gauge->compensated_mv = mv + DIV_ROUND_CLOSEST(counter_current * resistance, 10000);
+	}
+	mt6323_gauge_lookup(gauge, gauge->compensated_mv, &dod, &resistance);
+	if (now - gauge->tracked >= MT6323_D5_PERIOD_SEC) {
+		gauge->tracked = now;
+		if (charging && (counter_current < 0 || compensated_current < 0)) {
+			if (gauge->d5 > dod)
+				gauge->d5--;
+		} else if (gauge->d5 < dod) {
+			gauge->d5++;
+		}
+	}
+
+	if (!online && mv <= MT6323_EMPTY_MV) {
+		if (now - gauge->ui_tracked >= MT6323_GAUGE_PERIOD_SEC) {
+			gauge->ui_tracked = now;
+			gauge->capacity = max(gauge->capacity - 1, 0);
+		}
+		return;
+	}
+	target = clamp(100 - gauge->d5, 1, 99);
+	if (now - gauge->ui_tracked >= MT6323_D5_PERIOD_SEC) {
+		gauge->ui_tracked = now;
+		if (charging && gauge->capacity < target)
+			gauge->capacity++;
+		else if (gauge->capacity > target)
+			gauge->capacity--;
+	}
+}
+
+static void mt6323_gauge_resume(struct mt6323_gauge *gauge, time64_t elapsed,
+			       int old_ocv, int ocv)
+{
+	int dod, resistance;
+
+	if (!gauge->ready || elapsed <= 0)
+		return;
+	if (elapsed > 3600 && ocv != old_ocv && abs(ocv - gauge->counter_mv) <= 90) {
+		mt6323_gauge_lookup(gauge, ocv, &dod, &resistance);
+		/* A new open-circuit sample may account for discharge only. */
+		if (ocv <= gauge->counter_mv) {
+			mt6323_gauge_reset(gauge, dod);
+			return;
+		}
+	}
+	mt6323_gauge_integrate(gauge, elapsed > 3600 ? 40 : 20, elapsed);
 }
 
 #endif

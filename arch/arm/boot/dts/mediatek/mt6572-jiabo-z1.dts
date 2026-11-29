@@ -144,6 +144,8 @@
 			compatible = "jiabo,z1-mt6323-charger";
 			interrupt-parent = <&pmic>;
 			interrupts = <10 IRQ_TYPE_NONE>; /* CHRDET */
+			nvmem-cells = <&z1_battery_soc>;
+			nvmem-cell-names = "soc";
 		};
 
 		pmic: pmic {
@@ -156,6 +158,16 @@
 
 			rtc {
 				compatible = "mediatek,mt6323-rtc";
+
+				nvmem-layout {
+					compatible = "fixed-layout";
+					#address-cells = <1>;
+					#size-cells = <1>;
+
+					z1_battery_soc: soc@0 {
+						reg = <0 1>;
+					};
+				};
 			};
 
 			mt6323_codec: audio-codec {

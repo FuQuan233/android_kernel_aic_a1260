@@ -19,9 +19,8 @@
 #include <linux/mfd/mt6397/rtc.h>
 #include <linux/mod_devicetable.h>
 
-#define MT6350_RTC_AL_HOU		0x001c
-#define MT6350_RTC_FGSOC_MASK	GENMASK(14, 8)
-#define MT6350_RTC_FGSOC_SHIFT	8
+#define MTK_RTC_FGSOC_MASK	GENMASK(14, 8)
+#define MTK_RTC_FGSOC_SHIFT	8
 
 static int mtk_rtc_write_trigger(struct mt6397_rtc *rtc)
 {
@@ -44,8 +43,8 @@ static int mtk_rtc_write_trigger(struct mt6397_rtc *rtc)
 	return ret;
 }
 
-static int mt6350_rtc_soc_read(void *priv, unsigned int offset,
-			       void *val, size_t bytes)
+static int mtk_rtc_soc_read(void *priv, unsigned int offset,
+			    void *val, size_t bytes)
 {
 	struct mt6397_rtc *rtc = priv;
 	unsigned int data;
@@ -55,18 +54,17 @@ static int mt6350_rtc_soc_read(void *priv, unsigned int offset,
 		return -EINVAL;
 
 	mutex_lock(&rtc->lock);
-	ret = regmap_read(rtc->regmap, rtc->addr_base + MT6350_RTC_AL_HOU,
-			  &data);
+	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_AL_HOU, &data);
 	if (!ret)
-		*(u8 *)val = (data & MT6350_RTC_FGSOC_MASK) >>
-			    MT6350_RTC_FGSOC_SHIFT;
+		*(u8 *)val = (data & MTK_RTC_FGSOC_MASK) >>
+			    MTK_RTC_FGSOC_SHIFT;
 	mutex_unlock(&rtc->lock);
 
 	return ret;
 }
 
-static int mt6350_rtc_soc_write(void *priv, unsigned int offset,
-				void *val, size_t bytes)
+static int mtk_rtc_soc_write(void *priv, unsigned int offset,
+			     void *val, size_t bytes)
 {
 	struct mt6397_rtc *rtc = priv;
 	unsigned int readback;
@@ -85,34 +83,34 @@ static int mt6350_rtc_soc_write(void *priv, unsigned int offset,
 	 */
 	mutex_lock(&rtc->lock);
 	ret = regmap_update_bits(rtc->regmap,
-				 rtc->addr_base + MT6350_RTC_AL_HOU,
-				 MT6350_RTC_FGSOC_MASK,
-				 soc << MT6350_RTC_FGSOC_SHIFT);
+				 rtc->addr_base + RTC_AL_HOU,
+				 MTK_RTC_FGSOC_MASK,
+				 soc << MTK_RTC_FGSOC_SHIFT);
 	if (!ret)
 		ret = mtk_rtc_write_trigger(rtc);
 	if (!ret)
-		ret = regmap_read(rtc->regmap, rtc->addr_base + MT6350_RTC_AL_HOU,
+		ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_AL_HOU,
 				  &readback);
-	if (!ret && ((readback & MT6350_RTC_FGSOC_MASK) >>
-		     MT6350_RTC_FGSOC_SHIFT) != soc)
+	if (!ret && ((readback & MTK_RTC_FGSOC_MASK) >>
+		     MTK_RTC_FGSOC_SHIFT) != soc)
 		ret = -EIO;
 	mutex_unlock(&rtc->lock);
 
 	return ret;
 }
 
-static int mt6350_rtc_soc_register(struct mt6397_rtc *rtc)
+static int mtk_rtc_soc_register(struct mt6397_rtc *rtc, const char *name)
 {
 	struct nvmem_config config = {
-		.name = "mt6350-rtc-soc",
+		.name = name,
 		.id = NVMEM_DEVID_AUTO,
 		.type = NVMEM_TYPE_BATTERY_BACKED,
 		.root_only = true,
 		.size = 1,
 		.word_size = 1,
 		.stride = 1,
-		.reg_read = mt6350_rtc_soc_read,
-		.reg_write = mt6350_rtc_soc_write,
+		.reg_read = mtk_rtc_soc_read,
+		.reg_write = mtk_rtc_soc_write,
 		.priv = rtc,
 	};
 
@@ -460,8 +458,8 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 	ret = devm_rtc_register_device(rtc->rtc_dev);
 	if (ret)
 		return ret;
-	if (of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6350-rtc")) {
-		ret = mt6350_rtc_soc_register(rtc);
+	if (rtc->data->soc_nvmem) {
+		ret = mtk_rtc_soc_register(rtc, rtc->data->soc_nvmem);
 		if (ret)
 			return dev_err_probe(&pdev->dev, ret,
 					     "Failed to register RTC SOC storage\n");
@@ -510,6 +508,7 @@ static const struct mtk_rtc_data mt6323_rtc_data = {
 	.wrtgr = RTC_WRTGR_MT6323,
 	.unlock = true,
 	.year_offset = 68,
+	.soc_nvmem = "mt6323-rtc-soc",
 };
 
 static const struct mtk_rtc_data mt6350_rtc_data = {
@@ -517,6 +516,7 @@ static const struct mtk_rtc_data mt6350_rtc_data = {
 	.unlock = true,
 	.poweroff = true,
 	.year_offset = 68,
+	.soc_nvmem = "mt6350-rtc-soc",
 };
 
 static const struct of_device_id mt6397_rtc_of_match[] = {

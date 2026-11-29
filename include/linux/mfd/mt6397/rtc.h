@@ -48,6 +48,7 @@
 #define RTC_OFFSET_COUNT       7
 
 #define RTC_AL_SEC             0x0018
+#define RTC_AL_HOU             0x001c
 
 #define RTC_AL_SEC_MASK        0x003f
 #define RTC_AL_MIN_MASK        0x003f
@@ -64,6 +65,7 @@
 #define MTK_RTC_POLL_TIMEOUT   (jiffies_to_usecs(HZ))
 
 struct mtk_rtc_data {
+	const char              *soc_nvmem;
 	u32                     wrtgr;
 	bool                    unlock;
 	bool                    poweroff;
