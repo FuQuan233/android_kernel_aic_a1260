@@ -3,6 +3,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/delay.h>
+#include <linux/interrupt.h>
 #include <linux/ktime.h>
 #include <linux/mfd/mt6323/registers.h>
 #include <linux/module.h>
@@ -13,6 +14,7 @@
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/suspend.h>
 #include <linux/workqueue.h>
 
 #include "mt6323-battery.h"
@@ -81,6 +83,7 @@ struct mt6323_charger {
 	struct mt6323_gauge gauge;
 	struct mt6323_battery_sample sample;
 	time64_t battery_poll;
+	int irq;
 	int battery_status;
 	enum power_supply_charge_type charge_type;
 	bool online;
@@ -459,6 +462,8 @@ static const struct power_supply_desc mt6323_battery_desc = {
 
 static void mt6323_charger_stop(struct mt6323_charger *chg)
 {
+	if (chg->irq > 0)
+		disable_irq(chg->irq);
 	cancel_delayed_work_sync(&chg->work);
 	mt6323_charger_disable(chg);
 	pm_relax(chg->dev);
@@ -478,6 +483,13 @@ static int mt6323_charger_suspend(struct device *dev)
 		return ret ?: -EBUSY;
 	}
 
+	if (chg->irq > 0 && device_may_wakeup(dev)) {
+		ret = enable_irq_wake(chg->irq);
+		if (ret) {
+			queue_delayed_work(system_freezable_wq, &chg->work, 0);
+			return ret;
+		}
+	}
 	mt6323_charger_disable(chg);
 	return 0;
 }
@@ -486,6 +498,8 @@ static int mt6323_charger_resume(struct device *dev)
 {
 	struct mt6323_charger *chg = dev_get_drvdata(dev);
 
+	if (chg->irq > 0 && device_may_wakeup(dev))
+		disable_irq_wake(chg->irq);
 	chg->battery_poll = 0;
 	queue_delayed_work(system_freezable_wq, &chg->work, 0);
 	return 0;
@@ -493,6 +507,17 @@ static int mt6323_charger_resume(struct device *dev)
 
 static DEFINE_SIMPLE_DEV_PM_OPS(mt6323_charger_pm_ops, mt6323_charger_suspend,
 				mt6323_charger_resume);
+
+static irqreturn_t mt6323_charger_irq_thread(int irq, void *data)
+{
+	struct mt6323_charger *chg = data;
+
+	/* Catch insertion before the PMIC's suspend wake mask takes effect. */
+	if (device_may_wakeup(chg->dev))
+		pm_system_wakeup();
+	mod_delayed_work(system_freezable_wq, &chg->work, 0);
+	return IRQ_HANDLED;
+}
 
 static int mt6323_charger_probe(struct platform_device *pdev)
 {
@@ -518,6 +543,10 @@ static int mt6323_charger_probe(struct platform_device *pdev)
 	if ((id & 0xff) != 0x23)
 		return dev_err_probe(dev, -ENODEV, "unexpected PMIC ID %#x\n", id);
 
+	chg->irq = platform_get_irq_optional(pdev, 0);
+	if (chg->irq < 0 && chg->irq != -ENXIO)
+		return dev_err_probe(dev, chg->irq, "Cannot get CHRDET IRQ\n");
+
 	ret = mt6323_charger_setup(chg);
 	if (ret) {
 		dev_err_probe(dev, ret, "charger configuration failed\n");
@@ -542,6 +571,15 @@ static int mt6323_charger_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, chg);
 	INIT_DELAYED_WORK(&chg->work, mt6323_charger_work);
+	if (chg->irq > 0) {
+		ret = devm_request_threaded_irq(dev, chg->irq, NULL,
+						mt6323_charger_irq_thread,
+						IRQF_ONESHOT, "mt6323-chrdet", chg);
+		if (ret) {
+			dev_err_probe(dev, ret, "Cannot request CHRDET IRQ\n");
+			goto disable_firmware_charge;
+		}
+	}
 	queue_delayed_work(system_freezable_wq, &chg->work, 0);
 	return 0;
 

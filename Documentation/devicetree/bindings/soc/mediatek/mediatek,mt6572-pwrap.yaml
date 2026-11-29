@@ -32,6 +32,9 @@ properties:
     properties:
       compatible:
         const: jiabo,z1-mt6323-charger
+      interrupts:
+        maxItems: 1
+        description: PMIC charger detection interrupt
     required:
       - compatible
 

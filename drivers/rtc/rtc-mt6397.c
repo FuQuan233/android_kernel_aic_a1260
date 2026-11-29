@@ -419,7 +419,7 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 	if (IS_ERR(rtc->rtc_dev))
 		return PTR_ERR(rtc->rtc_dev);
 
-	/* MT6350's boot firmware may leave the RTC write interface locked. */
+	/* Boot firmware may leave the RTC write interface locked. */
 	if (rtc->data->unlock) {
 		ret = regmap_write(rtc->regmap, rtc->addr_base + 0x36, 0x586a);
 		if (!ret)
@@ -451,7 +451,7 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 	rtc->rtc_dev->start_secs = mktime64(1968, 1, 2, 0, 0, 0);
 	rtc->rtc_dev->set_start_time = true;
 	if (rtc->data->year_offset) {
-		/* MT6350 stores year zero as 1968, matching its factory BSP. */
+		/* These PMICs store year zero as 1968 in the factory BSP. */
 		rtc->rtc_dev->range_min = mktime64(1968, 1, 1, 0, 0, 0);
 		rtc->rtc_dev->range_max = mktime64(2095, 12, 31, 23, 59, 59);
 		rtc->rtc_dev->set_start_time = false;
@@ -506,6 +506,12 @@ static const struct mtk_rtc_data mt6397_rtc_data = {
 	.wrtgr = RTC_WRTGR_MT6397,
 };
 
+static const struct mtk_rtc_data mt6323_rtc_data = {
+	.wrtgr = RTC_WRTGR_MT6323,
+	.unlock = true,
+	.year_offset = 68,
+};
+
 static const struct mtk_rtc_data mt6350_rtc_data = {
 	.wrtgr = RTC_WRTGR_MT6397,
 	.unlock = true,
@@ -514,7 +520,7 @@ static const struct mtk_rtc_data mt6350_rtc_data = {
 };
 
 static const struct of_device_id mt6397_rtc_of_match[] = {
-	{ .compatible = "mediatek,mt6323-rtc", .data = &mt6397_rtc_data },
+	{ .compatible = "mediatek,mt6323-rtc", .data = &mt6323_rtc_data },
 	{ .compatible = "mediatek,mt6350-rtc", .data = &mt6350_rtc_data },
 	{ .compatible = "mediatek,mt6357-rtc", .data = &mt6358_rtc_data },
 	{ .compatible = "mediatek,mt6358-rtc", .data = &mt6358_rtc_data },

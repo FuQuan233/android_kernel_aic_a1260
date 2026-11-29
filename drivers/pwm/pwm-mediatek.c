@@ -50,6 +50,7 @@ struct pwm_mediatek_of_data {
  * @clk_top: the top clock generator
  * @clk_main: the clock used by PWM core
  * @soc: pointer to chip's platform data
+ * @active: channels holding clock references while generating a waveform
  * @clk_pwms: the clock and clkrate used by each PWM channel
  */
 struct pwm_mediatek_chip {
@@ -57,6 +58,7 @@ struct pwm_mediatek_chip {
 	struct clk *clk_top;
 	struct clk *clk_main;
 	const struct pwm_mediatek_of_data *soc;
+	u32 active;
 	struct {
 		struct clk *clk;
 		unsigned long rate;
@@ -159,27 +161,20 @@ static int pwm_mediatek_config(struct pwm_chip *chip, struct pwm_device *pwm,
 			       u64 duty_ns, u64 period_ns)
 {
 	struct pwm_mediatek_chip *pc = to_pwm_mediatek_chip(chip);
-	u32 clkdiv, enable;
+	u32 clkdiv;
 	u32 reg_width = PWMDWIDTH, reg_thres = PWMTHRES;
 	u64 cnt_period, cnt_duty;
 	unsigned long clk_rate;
-	int ret;
-
-	ret = pwm_mediatek_clk_enable(pc, pwm->hwpwm);
-	if (ret < 0)
-		return ret;
 
 	clk_rate = pc->clk_pwms[pwm->hwpwm].rate;
+
+	cnt_period = mul_u64_u64_div_u64(period_ns, clk_rate, NSEC_PER_SEC);
+	if (cnt_period == 0)
+		return -ERANGE;
 
 	/* Make sure we use the bus clock and not the 26MHz clock */
 	if (pc->soc->pwm_ck_26m_sel_reg)
 		writel(0, pc->regs + pc->soc->pwm_ck_26m_sel_reg);
-
-	cnt_period = mul_u64_u64_div_u64(period_ns, clk_rate, NSEC_PER_SEC);
-	if (cnt_period == 0) {
-		ret = -ERANGE;
-		goto out;
-	}
 
 	if (cnt_period > FIELD_MAX(PWMDWIDTH_PERIOD) + 1) {
 		if (cnt_period >= ((FIELD_MAX(PWMDWIDTH_PERIOD) + 1) << FIELD_MAX(PWMCON_CLKDIV))) {
@@ -197,17 +192,11 @@ static int pwm_mediatek_config(struct pwm_chip *chip, struct pwm_device *pwm,
 	if (cnt_duty > cnt_period)
 		cnt_duty = cnt_period;
 
-	if (cnt_duty) {
-		cnt_duty -= 1;
-		enable = BIT(pwm->hwpwm);
-	} else {
-		enable = 0;
-	}
-
 	cnt_period -= 1;
 
 	dev_dbg(&chip->dev, "pwm#%u: %lld/%lld @%lu -> CON: %x, PERIOD: %llx, DUTY: %llx\n",
-		pwm->hwpwm, duty_ns, period_ns, clk_rate, clkdiv, cnt_period, cnt_duty);
+		pwm->hwpwm, duty_ns, period_ns, clk_rate, clkdiv, cnt_period,
+		cnt_duty ? cnt_duty - 1 : 0);
 
 	if (pc->soc->pwm45_fixup && pwm->hwpwm > 2) {
 		/*
@@ -221,45 +210,51 @@ static int pwm_mediatek_config(struct pwm_chip *chip, struct pwm_device *pwm,
 	pwm_mediatek_writel(pc, pwm->hwpwm, PWMCON, BIT(15) | clkdiv);
 	pwm_mediatek_writel(pc, pwm->hwpwm, reg_width, cnt_period);
 
-	if (enable) {
-		pwm_mediatek_writel(pc, pwm->hwpwm, reg_thres, cnt_duty);
-		pwm_mediatek_enable(chip, pwm);
-	} else {
-		pwm_mediatek_disable(chip, pwm);
-	}
+	if (!cnt_duty)
+		return 0;
 
-out:
-	pwm_mediatek_clk_disable(pc, pwm->hwpwm);
-
-	return ret;
+	pwm_mediatek_writel(pc, pwm->hwpwm, reg_thres, cnt_duty - 1);
+	return 1;
 }
 
 static int pwm_mediatek_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 			      const struct pwm_state *state)
 {
 	struct pwm_mediatek_chip *pc = to_pwm_mediatek_chip(chip);
-	int err;
+	u32 channel = BIT(pwm->hwpwm);
+	bool was_active = pc->active & channel;
+	int ret = 0;
 
 	if (state->polarity != PWM_POLARITY_NORMAL)
 		return -EINVAL;
 
-	if (!state->enabled) {
-		if (pwm->state.enabled) {
-			pwm_mediatek_disable(chip, pwm);
-			pwm_mediatek_clk_disable(pc, pwm->hwpwm);
-		}
-
+	if (!state->enabled && !was_active)
 		return 0;
+
+	if (!was_active) {
+		ret = pwm_mediatek_clk_enable(pc, pwm->hwpwm);
+		if (ret)
+			return ret;
 	}
 
-	err = pwm_mediatek_config(chip, pwm, state->duty_cycle, state->period);
-	if (err)
-		return err;
+	if (state->enabled)
+		ret = pwm_mediatek_config(chip, pwm, state->duty_cycle, state->period);
+	if (ret < 0) {
+		if (!was_active)
+			pwm_mediatek_clk_disable(pc, pwm->hwpwm);
+		return ret;
+	}
 
-	if (!pwm->state.enabled)
-		err = pwm_mediatek_clk_enable(pc, pwm->hwpwm);
-
-	return err;
+	if (ret) {
+		pwm_mediatek_enable(chip, pwm);
+		pc->active |= channel;
+	} else {
+		/* A zero-width waveform uses the same inactive output as disable. */
+		pwm_mediatek_disable(chip, pwm);
+		pc->active &= ~channel;
+		pwm_mediatek_clk_disable(pc, pwm->hwpwm);
+	}
+	return 0;
 }
 
 static int pwm_mediatek_get_state(struct pwm_chip *chip, struct pwm_device *pwm,
@@ -358,6 +353,7 @@ static int pwm_mediatek_init_used_clks(struct pwm_mediatek_chip *pc)
 		handled |= BIT(hwpwm);
 	}
 
+	pc->active = handled;
 	clk_disable_unprepare(pc->clk_main);
 err_enable_main:
 
