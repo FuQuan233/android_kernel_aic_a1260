@@ -21,6 +21,12 @@ allOf:
     then:
       properties:
         linux,keycodes: false
+        touch-overlay:
+          description: Button segments outside the display in raw controller coordinates.
+          patternProperties:
+            '^segment-':
+              required:
+                - linux,code
 
 properties:
   compatible:
