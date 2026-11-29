@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/mediatek/mediatek,mt6572-spm-suspend.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6572 SPM suspend controller
+
+maintainers:
+  - FuQuan <i@fuquan.moe>
+
+description: |
+  Child of the MT6572 SCPSYS power controller. The suspend sequencer uses
+  the parent's SPM register resource. SCPSYS owns the power-domain registers.
+
+properties:
+  compatible:
+    const: mediatek,mt6572-spm-suspend
+
+  clocks:
+    items:
+      - description: 26 MHz clock for the power control microcontroller (PCM)
+      - description: Memory sleep delay circuit clock
+
+  clock-names:
+    items:
+      - const: spm
+      - const: memslp-dlyer
+
+  mediatek,gic:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: GIC whose interrupt enables are saved for the suspend WFI
+
+  mediatek,wakeup-timer:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: GPT controller providing the RTC-clocked GPT3 wake guard
+
+  interrupts:
+    items:
+      - description: SPM IRQ0, signalled when the PCM returns
+      - description: EINT parent, also carrying the PMIC wake signal
+
+required:
+  - compatible
+  - clocks
+  - clock-names
+  - mediatek,gic
+  - mediatek,wakeup-timer
+  - interrupts
+
+additionalProperties: false

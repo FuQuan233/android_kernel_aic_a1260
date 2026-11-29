@@ -18,5 +18,6 @@
 /* Additional output for assigning the MSDC0 mux parent. */
 #define CLK_TOP_UNIVPLL_D6	74
 #define CLK_TOP_AUDIO		75
+#define CLK_TOP_MEMSLP_DLYER	76
 
 #endif
