@@ -29,6 +29,7 @@
 #define MT6323_VBAT_CV_VTH	GENMASK(4, 0)
 #define MT6323_VBAT_CV_4200MV	0
 #define MT6323_CS_VTH		GENMASK(3, 0)
+#define MT6323_CS_450MA		12
 #define MT6323_CS_200MA		14
 #define MT6323_VBAT_OV_EN	BIT(0)
 #define MT6323_VBAT_OV_VTH	GENMASK(3, 1)
@@ -56,10 +57,11 @@
 #define MT6323_AUXADC_VALUE	GENMASK(14, 0)
 #define MT6323_AUXADC_VREF_MV	1800
 
-/* The stock 10 kOhm curve places these bounds at about 5 and 40 C. */
-#define Z1_NTC_PULLUP_OHMS	16900
-#define Z1_NTC_MIN_OHMS		5834
-#define Z1_NTC_MAX_OHMS		22021
+/* Charging temperature limits in tenths of a degree Celsius. */
+#define Z1_CHARGE_MIN_TEMP	50
+#define Z1_CHARGE_MAX_TEMP	400
+#define Z1_PRECHARGE_MIN_MV	2900
+#define Z1_PRECHARGE_MAX_MV	3400
 #define MT6323_GAUGE_PERIOD_SEC	10
 
 struct mt6323_battery_sample {
@@ -80,9 +82,10 @@ struct mt6323_charger {
 	struct mt6323_battery_sample sample;
 	time64_t battery_poll;
 	int battery_status;
+	enum power_supply_charge_type charge_type;
 	bool online;
-	bool charging;
 	bool full;
+	bool firmware_charge;
 };
 
 static int mt6323_adc_read(struct regmap *map, unsigned int channel,
@@ -107,17 +110,16 @@ static int mt6323_adc_read(struct regmap *map, unsigned int channel,
 	return FIELD_GET(MT6323_AUXADC_VALUE, val) * gain * MT6323_AUXADC_VREF_MV / 32768;
 }
 
-static int mt6323_charger_setup(struct regmap *map)
+static int mt6323_charger_setup(struct mt6323_charger *chg)
 {
+	struct regmap *map = chg->map;
 	static const struct {
 		unsigned int reg, mask, val;
 	} updates[] = {
-		{ MT6323_CHR_CON0, MT6323_CHR_EN | MT6323_CSDAC_EN, 0 },
 		{ MT6323_CHR_CON1, MT6323_VCDT_HV_VTH,
 		  FIELD_PREP_CONST(MT6323_VCDT_HV_VTH, MT6323_VCDT_HV_6V) },
 		{ MT6323_CHR_CON0, MT6323_VCDT_HV_EN, MT6323_VCDT_HV_EN },
 		{ MT6323_CHR_CON3, MT6323_VBAT_CV_VTH, MT6323_VBAT_CV_4200MV },
-		{ MT6323_CHR_CON4, MT6323_CS_VTH, MT6323_CS_200MA },
 		{ MT6323_CHR_CON6, MT6323_VBAT_OV_EN | MT6323_VBAT_OV_VTH,
 		  MT6323_VBAT_OV_EN | FIELD_PREP_CONST(MT6323_VBAT_OV_VTH, MT6323_VBAT_OV_4300MV) },
 		{ MT6323_CHR_CON7, MT6323_BATON_EN, MT6323_BATON_EN },
@@ -135,7 +137,24 @@ static int mt6323_charger_setup(struct regmap *map)
 		  MT6323_VBAT_CV_EN | MT6323_CS_EN },
 		{ MT6323_AUXADC_CON11, MT6323_AUXADC_VBUF_EN, MT6323_AUXADC_VBUF_EN },
 	};
+	unsigned int input, current_sel;
 	int ret;
+
+	ret = regmap_read(map, MT6323_CHR_CON0, &input);
+	if (ret)
+		return ret;
+	ret = regmap_read(map, MT6323_CHR_CON4, &current_sel);
+	if (ret)
+		return ret;
+	/* Keep the bootloader's verified charging path until VBAT is checked. */
+	chg->firmware_charge = (input & (MT6323_CHRDET | MT6323_CHR_EN | MT6323_CSDAC_EN)) ==
+			      (MT6323_CHRDET | MT6323_CHR_EN | MT6323_CSDAC_EN) &&
+			      FIELD_GET(MT6323_CS_VTH, current_sel) == MT6323_CS_450MA;
+	if (!chg->firmware_charge) {
+		ret = regmap_clear_bits(map, MT6323_CHR_CON0, MT6323_CHR_EN | MT6323_CSDAC_EN);
+		if (ret)
+			return ret;
+	}
 
 	for (size_t i = 0; i < ARRAY_SIZE(updates); i++) {
 		ret = regmap_update_bits(map, updates[i].reg, updates[i].mask, updates[i].val);
@@ -150,7 +169,8 @@ static void mt6323_charger_disable(struct mt6323_charger *chg)
 	/* Keep the watchdog armed if disabling the power stage failed. */
 	if (!regmap_clear_bits(chg->map, MT6323_CHR_CON0, MT6323_CHR_EN | MT6323_CSDAC_EN))
 		regmap_clear_bits(chg->map, MT6323_CHR_CON13, MT6323_CHRWDT_EN);
-	WRITE_ONCE(chg->charging, false);
+	WRITE_ONCE(chg->firmware_charge, false);
+	WRITE_ONCE(chg->charge_type, POWER_SUPPLY_CHARGE_TYPE_NONE);
 }
 
 static int mt6323_charger_feed(struct mt6323_charger *chg)
@@ -171,14 +191,21 @@ static int mt6323_charger_check(struct mt6323_charger *chg,
 				struct mt6323_battery_sample *sample,
 				bool sample_due)
 {
-	unsigned int input, baton, ov, ntc;
+	unsigned int input, baton, ov;
 	bool was_online = chg->online;
-	int ret, sum, i;
+	int ret, sum, i, temp;
 
 	ret = regmap_read(chg->map, MT6323_CHR_CON0, &input);
 	if (ret)
 		return ret;
 	WRITE_ONCE(chg->online, !!(input & MT6323_CHRDET));
+	/* The PMIC charger watchdog needs servicing while VBUS is present. */
+	if (chg->online != was_online) {
+		if (chg->online)
+			pm_stay_awake(chg->dev);
+		else
+			pm_relax(chg->dev);
+	}
 	if (!chg->online && !was_online && !sample_due)
 		return 0;
 	ret = regmap_read(chg->map, MT6323_CHR_CON7, &baton);
@@ -219,8 +246,8 @@ static int mt6323_charger_check(struct mt6323_charger *chg,
 
 	if (!sample->ntc_mv || sample->ntc_mv >= MT6323_AUXADC_VREF_MV)
 		return 0;
-	ntc = Z1_NTC_PULLUP_OHMS * sample->ntc_mv / (MT6323_AUXADC_VREF_MV - sample->ntc_mv);
-	if (ntc < Z1_NTC_MIN_OHMS || ntc > Z1_NTC_MAX_OHMS)
+	temp = mt6323_gauge_temp(sample->ntc_mv);
+	if (temp < Z1_CHARGE_MIN_TEMP || temp > Z1_CHARGE_MAX_TEMP)
 		return 0;
 
 	if (sample->voltage_mv >= 4200)
@@ -228,7 +255,7 @@ static int mt6323_charger_check(struct mt6323_charger *chg,
 	else if (sample->voltage_mv <= 4100)
 		chg->full = false;
 
-	return sample->voltage_mv >= 3000 && !chg->full;
+	return sample->voltage_mv >= Z1_PRECHARGE_MIN_MV && !chg->full;
 }
 
 static int mt6323_battery_status(struct mt6323_charger *chg, bool present)
@@ -237,7 +264,7 @@ static int mt6323_battery_status(struct mt6323_charger *chg, bool present)
 		return POWER_SUPPLY_STATUS_UNKNOWN;
 	if (!chg->online)
 		return POWER_SUPPLY_STATUS_DISCHARGING;
-	if (chg->charging)
+	if (chg->charge_type != POWER_SUPPLY_CHARGE_TYPE_NONE)
 		return POWER_SUPPLY_STATUS_CHARGING;
 	return chg->full ? POWER_SUPPLY_STATUS_FULL : POWER_SUPPLY_STATUS_NOT_CHARGING;
 }
@@ -266,7 +293,8 @@ static void mt6323_battery_update(struct mt6323_charger *chg,
 	    (raw & MT6323_AUXADC_READY))
 		ocv = FIELD_GET(MT6323_AUXADC_VALUE, raw) * 7200 / 32768 + 8;
 	mt6323_gauge_update(gauge, now, sample->voltage_mv, ocv, temp,
-			    chg->charging, chg->battery_status == POWER_SUPPLY_STATUS_FULL);
+			    chg->battery_status == POWER_SUPPLY_STATUS_CHARGING,
+			    chg->battery_status == POWER_SUPPLY_STATUS_FULL);
 	if (seeding)
 		dev_info(chg->dev, "BSP OAM battery gauge: %d%%, VBAT %d mV, wakeup OCV %d mV\n",
 			 gauge->capacity, sample->voltage_mv, ocv);
@@ -280,38 +308,52 @@ static void mt6323_charger_work(struct work_struct *work)
 	struct mt6323_charger *chg = container_of(to_delayed_work(work),
 						 struct mt6323_charger, work);
 	bool was_online = chg->online;
-	bool was_charging = chg->charging;
+	enum power_supply_charge_type old_type = chg->charge_type;
+	bool had_firmware_charge = chg->firmware_charge;
 	time64_t now = ktime_get_seconds();
 	struct mt6323_battery_sample sample = {};
 	bool sample_due = now >= chg->battery_poll;
-	int ret;
+	int ret, current_ma = 0;
 
 	ret = mt6323_charger_check(chg, &sample, sample_due);
+	/* Once voltage recovers, keep the regular limit for this connection. */
+	if (!chg->online || sample.voltage_mv > Z1_PRECHARGE_MAX_MV)
+		WRITE_ONCE(chg->firmware_charge, false);
 	if (ret > 0) {
-		ret = mt6323_charger_feed(chg);
+		bool precharge = sample.voltage_mv <= Z1_PRECHARGE_MAX_MV;
+		unsigned int current_sel = chg->firmware_charge ? MT6323_CS_450MA : MT6323_CS_200MA;
+
+		ret = regmap_update_bits(chg->map, MT6323_CHR_CON4, MT6323_CS_VTH, current_sel);
+		if (!ret)
+			ret = mt6323_charger_feed(chg);
 		if (!ret)
 			ret = regmap_set_bits(chg->map, MT6323_CHR_CON0,
 					      MT6323_CHR_EN | MT6323_CSDAC_EN);
 		if (!ret) {
-			WRITE_ONCE(chg->charging, true);
-			pm_wakeup_event(chg->dev, 2500);
+			current_ma = chg->firmware_charge ? 450 : 200;
+			WRITE_ONCE(chg->charge_type, precharge ? POWER_SUPPLY_CHARGE_TYPE_TRICKLE :
+				   POWER_SUPPLY_CHARGE_TYPE_STANDARD);
 		} else {
 			mt6323_charger_disable(chg);
 		}
-	} else if (was_charging || ret < 0) {
+	} else if (old_type != POWER_SUPPLY_CHARGE_TYPE_NONE || had_firmware_charge || ret < 0) {
 		mt6323_charger_disable(chg);
 	}
 	if (ret < 0)
 		dev_warn_ratelimited(chg->dev, "charger handling failed: %d\n", ret);
-	if (was_charging != chg->charging)
-		dev_info(chg->dev, "charging %s (battery %d mV)\n",
-			 chg->charging ? "enabled" : "stopped", sample.voltage_mv);
+	if (old_type != chg->charge_type || had_firmware_charge != chg->firmware_charge)
+		dev_info(chg->dev, "charge current limit %d mA (battery %d mV)\n",
+			 current_ma, sample.voltage_mv);
+	/* Seed the gauge on the next poll after the firmware current drops. */
+	if (!chg->gauge.ready && had_firmware_charge && !chg->firmware_charge)
+		sample.valid = false;
 	if (sample.valid && (sample_due || was_online != chg->online ||
 			     chg->battery_status != mt6323_battery_status(chg, sample.present))) {
 		chg->battery_poll = now + MT6323_GAUGE_PERIOD_SEC;
 		mt6323_battery_update(chg, &sample, now);
 	}
-	if (was_online != chg->online || was_charging != chg->charging)
+	if (was_online != chg->online || old_type != chg->charge_type ||
+	    had_firmware_charge != chg->firmware_charge)
 		power_supply_changed(chg->psy);
 
 	queue_delayed_work(system_freezable_wq, &chg->work, HZ);
@@ -328,11 +370,14 @@ static int mt6323_charger_get_property(struct power_supply *psy,
 		val->intval = READ_ONCE(chg->online);
 		return 0;
 	case POWER_SUPPLY_PROP_STATUS:
-		val->intval = READ_ONCE(chg->charging) ? POWER_SUPPLY_STATUS_CHARGING :
-						       POWER_SUPPLY_STATUS_NOT_CHARGING;
+		val->intval = READ_ONCE(chg->charge_type) != POWER_SUPPLY_CHARGE_TYPE_NONE ?
+			      POWER_SUPPLY_STATUS_CHARGING : POWER_SUPPLY_STATUS_NOT_CHARGING;
+		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_TYPE:
+		val->intval = READ_ONCE(chg->charge_type);
 		return 0;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
-		val->intval = 200000;
+		val->intval = READ_ONCE(chg->firmware_charge) ? 450000 : 200000;
 		return 0;
 	default:
 		return -EINVAL;
@@ -342,6 +387,7 @@ static int mt6323_charger_get_property(struct power_supply *psy,
 static const enum power_supply_property mt6323_charger_properties[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_CHARGE_TYPE,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
 };
 
@@ -420,7 +466,19 @@ static void mt6323_charger_stop(struct mt6323_charger *chg)
 
 static int mt6323_charger_suspend(struct device *dev)
 {
-	mt6323_charger_stop(dev_get_drvdata(dev));
+	struct mt6323_charger *chg = dev_get_drvdata(dev);
+	unsigned int input;
+	int ret;
+
+	cancel_delayed_work_sync(&chg->work);
+	/* CHRDET may change after the last poll and before suspend starts. */
+	ret = regmap_read(chg->map, MT6323_CHR_CON0, &input);
+	if (ret || (input & MT6323_CHRDET)) {
+		queue_delayed_work(system_freezable_wq, &chg->work, 0);
+		return ret ?: -EBUSY;
+	}
+
+	mt6323_charger_disable(chg);
 	return 0;
 }
 
@@ -450,6 +508,7 @@ static int mt6323_charger_probe(struct platform_device *pdev)
 	chg->dev = dev;
 	mutex_init(&chg->battery_lock);
 	chg->battery_status = POWER_SUPPLY_STATUS_UNKNOWN;
+	chg->charge_type = POWER_SUPPLY_CHARGE_TYPE_NONE;
 	chg->map = dev_get_regmap(dev->parent, NULL);
 	if (!chg->map)
 		return -ENODEV;
@@ -459,26 +518,37 @@ static int mt6323_charger_probe(struct platform_device *pdev)
 	if ((id & 0xff) != 0x23)
 		return dev_err_probe(dev, -ENODEV, "unexpected PMIC ID %#x\n", id);
 
-	ret = mt6323_charger_setup(chg->map);
-	if (ret)
-		return dev_err_probe(dev, ret, "charger configuration failed\n");
+	ret = mt6323_charger_setup(chg);
+	if (ret) {
+		dev_err_probe(dev, ret, "charger configuration failed\n");
+		goto disable_firmware_charge;
+	}
 
 	ret = devm_device_init_wakeup(dev);
 	if (ret)
-		return ret;
+		goto disable_firmware_charge;
 	cfg.drv_data = chg;
 	cfg.fwnode = dev_fwnode(dev);
 	chg->psy = devm_power_supply_register(dev, &mt6323_charger_desc, &cfg);
-	if (IS_ERR(chg->psy))
-		return PTR_ERR(chg->psy);
+	if (IS_ERR(chg->psy)) {
+		ret = PTR_ERR(chg->psy);
+		goto disable_firmware_charge;
+	}
 	chg->battery = devm_power_supply_register(dev, &mt6323_battery_desc, &cfg);
-	if (IS_ERR(chg->battery))
-		return PTR_ERR(chg->battery);
+	if (IS_ERR(chg->battery)) {
+		ret = PTR_ERR(chg->battery);
+		goto disable_firmware_charge;
+	}
 
 	platform_set_drvdata(pdev, chg);
 	INIT_DELAYED_WORK(&chg->work, mt6323_charger_work);
 	queue_delayed_work(system_freezable_wq, &chg->work, 0);
 	return 0;
+
+disable_firmware_charge:
+	if (chg->firmware_charge)
+		mt6323_charger_disable(chg);
+	return ret;
 }
 
 static void mt6323_charger_shutdown(struct platform_device *pdev)
