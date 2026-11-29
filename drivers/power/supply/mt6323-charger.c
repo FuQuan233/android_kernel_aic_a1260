@@ -32,7 +32,7 @@
 #define MT6323_VBAT_CV_EN	BIT(1)
 #define MT6323_CS_EN		BIT(3)
 #define MT6323_VBAT_CV_VTH	GENMASK(4, 0)
-#define MT6323_VBAT_CV_4200MV	0
+#define MT6323_VBAT_CV_4175MV	14
 #define MT6323_CS_VTH		GENMASK(3, 0)
 #define MT6323_CS_450MA		12
 #define MT6323_CS_200MA		14
@@ -70,7 +70,7 @@
 #define Z1_CHARGE_CEILING_MV	4250
 #define Z1_CC_TO_CV_MV		4050
 #define Z1_RECHARGE_MV		4110
-#define Z1_CHARGE_TAPER_MV	4180
+#define Z1_CHARGE_TAPER_MV	4160
 #define Z1_CHARGE_TAPER_MA	70
 #define Z1_CHARGE_TAPER_SEC	60
 #define Z1_CHARGE_TAPER_SAMPLES	8
@@ -163,7 +163,8 @@ static int mt6323_charger_setup(struct mt6323_charger *chg)
 		{ MT6323_CHR_CON1, MT6323_VCDT_HV_VTH,
 		  FIELD_PREP_CONST(MT6323_VCDT_HV_VTH, MT6323_VCDT_HV_6V) },
 		{ MT6323_CHR_CON0, MT6323_VCDT_HV_EN, MT6323_VCDT_HV_EN },
-		{ MT6323_CHR_CON3, MT6323_VBAT_CV_VTH, MT6323_VBAT_CV_4200MV },
+		/* Allow for the measured VBAT rise above the nominal CV setting. */
+		{ MT6323_CHR_CON3, MT6323_VBAT_CV_VTH, MT6323_VBAT_CV_4175MV },
 		{ MT6323_CHR_CON6, MT6323_VBAT_OV_EN | MT6323_VBAT_OV_VTH,
 		  MT6323_VBAT_OV_EN | FIELD_PREP_CONST(MT6323_VBAT_OV_VTH, MT6323_VBAT_OV_4300MV) },
 		{ MT6323_CHR_CON7, MT6323_BATON_EN, MT6323_BATON_EN },
@@ -358,7 +359,7 @@ static bool mt6323_charger_full(struct mt6323_charger *chg, int mv,
 	chg->taper_samples = 0;
 	dev_dbg(chg->dev, "charge taper: VBAT %d mV, %d mA\n", mv, current_ma);
 
-	/* Retain the 4.2 V hardware CV limit and require a sustained taper. */
+	/* Require a sustained current taper near the hardware CV limit. */
 	if (mv < Z1_CHARGE_TAPER_MV || current_ma < -20 ||
 	    current_ma > Z1_CHARGE_TAPER_MA)
 		goto reset;
