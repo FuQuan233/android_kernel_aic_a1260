@@ -41,8 +41,9 @@ static const struct mtk_gate mt6572_top_gates[] = {
 		  &mt6572_top1_regs, 17, &mtk_clk_gate_ops_setclr),
 	GATE_MTK(CLK_TOP_BTIF, "mt6572_btif", "mt6572_axi",
 		  &mt6572_top1_regs, 12, &mtk_clk_gate_ops_setclr),
-	GATE_MTK(CLK_TOP_CONNSYS, "mt6572_connsys", NULL,
-		  &mt6572_top1_regs, 26, &mtk_clk_gate_ops_setclr),
+	/* SPM must keep running after the last connectivity user leaves. */
+	GATE_MTK_FLAGS(CLK_TOP_SPM, "mt6572_spm", "dummy26m", &mt6572_top1_regs,
+		       26, &mtk_clk_gate_ops_setclr, CLK_IS_CRITICAL),
 	GATE_MTK(CLK_TOP_AUDIO, "mt6572_audio", "mt6572_axi",
 		  &mt6572_top1_regs, 25, &mtk_clk_gate_ops_setclr),
 };

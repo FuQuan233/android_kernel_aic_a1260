@@ -181,7 +181,7 @@
 		interrupts = <GIC_SPI 122 IRQ_TYPE_LEVEL_LOW>,
 			     <GIC_SPI 52 IRQ_TYPE_LEVEL_LOW>;
 		interrupt-names = "bgf", "btif";
-		clocks = <&topckgen CLK_TOP_BTIF>, <&topckgen CLK_TOP_CONNSYS>;
+		clocks = <&topckgen CLK_TOP_BTIF>, <&topckgen CLK_TOP_SPM>;
 		clock-names = "btif", "conn";
 		power-domains = <&scpsys MT6572_POWER_DOMAIN_CONN>;
 		memory-region = <&conn_memory>;
@@ -241,6 +241,10 @@
 
 &gpu {
 	status = "okay";
+};
+
+&scpsys {
+	compatible = "jiabo,z1-scpsys", "mediatek,mt6572-scpsys";
 };
 
 &{/cpus} {

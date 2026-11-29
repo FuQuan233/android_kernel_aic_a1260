@@ -585,9 +585,7 @@ static void mtk_register_power_domains(struct platform_device *pdev,
 		 * late_init time.
 		 */
 		if (MTK_SCPD_CAPS(scpd, MTK_SCPD_KEEP_BOOT_STATE)) {
-			/* MCU reset/analog supplies must be sequenced by WMT. Do not
-			 * run an unrequested CONSYS power cycle during registration.
-			 */
+			/* Leave firmware-owned domains in their current state. */
 			ret = scpsys_domain_is_on(scpd);
 			if (ret < 0) {
 				dev_warn(&pdev->dev, "%s power status disagrees\n", genpd->name);
@@ -1147,9 +1145,28 @@ static const struct scp_domain_data scp_domain_data_mt6572[] = {
 		.clk_id = { CLK_NONE },
 		.caps = MTK_SCPD_ACTIVE_WAKEUP | MTK_SCPD_KEEP_BOOT_STATE,
 	},
+	[MT6572_POWER_DOMAIN_MD1] = {
+		.name = "md1",
+		.sta_mask = PWR_STATUS_MD1,
+		.ctl_offs = SPM_MD_PWR_CON,
+		.sram_pdn_bits = BIT(8),
+		/* MT6572 BSP md_power_off() isolates the bus for forced shutdown. */
+		.bus_prot_mask = GENMASK(10, 7),
+		.caps = MTK_SCPD_KEEP_BOOT_STATE,
+	},
 };
 
 static const struct scp_soc_data mt6572_data = {
+	.domains = scp_domain_data_mt6572,
+	.num_domains = MT6572_POWER_DOMAIN_CONN + 1,
+	.regs = {
+		.pwr_sta_offs = SPM_PWR_STATUS,
+		.pwr_sta2nd_offs = SPM_PWR_STATUS_2ND,
+	},
+	.bus_prot_reg_update = true,
+};
+
+static const struct scp_soc_data jiabo_z1_data = {
 	.domains = scp_domain_data_mt6572,
 	.num_domains = ARRAY_SIZE(scp_domain_data_mt6572),
 	.regs = {
@@ -1241,6 +1258,9 @@ static const struct scp_soc_data mt8173_data = {
 
 static const struct of_device_id of_scpsys_match_tbl[] = {
 	{
+		.compatible = "jiabo,z1-scpsys",
+		.data = &jiabo_z1_data,
+	}, {
 		.compatible = "mediatek,mt6572-scpsys",
 		.data = &mt6572_data,
 	}, {
