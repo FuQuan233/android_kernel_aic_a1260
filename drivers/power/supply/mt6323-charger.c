@@ -64,6 +64,7 @@
 #define Z1_CHARGE_MAX_TEMP	400
 #define Z1_PRECHARGE_MIN_MV	2900
 #define Z1_PRECHARGE_MAX_MV	3400
+#define Z1_CHARGE_CEILING_MV	4250
 #define Z1_RECHARGE_MV		4100
 #define Z1_CHARGE_TAPER_MV	4180
 #define Z1_CHARGE_TAPER_MA	70
@@ -99,6 +100,7 @@ struct mt6323_charger {
 	bool online;
 	bool full;
 	bool firmware_charge;
+	bool voltage_fault;
 };
 
 static int mt6323_adc_read(struct regmap *map, unsigned int channel,
@@ -206,12 +208,14 @@ static int mt6323_charger_check(struct mt6323_charger *chg,
 {
 	unsigned int input, baton, ov;
 	bool was_online = chg->online;
-	int ret, sum, i, temp;
+	int ret, peak_mv, sum, i, temp;
 
 	ret = regmap_read(chg->map, MT6323_CHR_CON0, &input);
 	if (ret)
 		return ret;
 	WRITE_ONCE(chg->online, !!(input & MT6323_CHRDET));
+	if (!chg->online)
+		chg->voltage_fault = false;
 	/* The PMIC charger watchdog needs servicing while VBUS is present. */
 	if (chg->online != was_online) {
 		if (chg->online)
@@ -237,24 +241,34 @@ static int mt6323_charger_check(struct mt6323_charger *chg,
 	sample->voltage_mv = mt6323_adc_read(chg->map, 7, MT6323_AUXADC_ADC0, 4);
 	if (sample->voltage_mv < 0)
 		return sample->voltage_mv;
+	peak_mv = sample->voltage_mv;
 	if (!chg->gauge.ready && sample_due) {
 		sum = sample->voltage_mv;
 		for (i = 1; i < 5; i++) {
 			ret = mt6323_adc_read(chg->map, 7, MT6323_AUXADC_ADC0, 4);
 			if (ret < 0)
 				return ret;
+			peak_mv = max(peak_mv, ret);
 			sum += ret;
 		}
 		sample->voltage_mv = sum / 5;
 	}
 	sample->valid = sample->voltage_mv >= 2500 && sample->voltage_mv <= 4500;
-	if (!sample->valid || !chg->online || (input & MT6323_VCDT_HV_DET))
+	if (!chg->online || (input & MT6323_VCDT_HV_DET) || chg->voltage_fault)
 		return 0;
 
 	ret = regmap_read(chg->map, MT6323_CHR_CON6, &ov);
 	if (ret)
 		return ret;
-	if (ov & MT6323_VBAT_OV_DET)
+	/* Stop above the CV range even if the PMIC's 4.3 V trip has not fired. */
+	if ((ov & MT6323_VBAT_OV_DET) || peak_mv >= Z1_CHARGE_CEILING_MV) {
+		chg->voltage_fault = true;
+		chg->full = false;
+		dev_warn(chg->dev, "charging suspended until USB removal: VBAT %d mV, PMIC overvoltage=%u\n",
+			 peak_mv, !!(ov & MT6323_VBAT_OV_DET));
+		return 0;
+	}
+	if (!sample->valid)
 		return 0;
 
 	if (!sample->ntc_mv || sample->ntc_mv >= MT6323_AUXADC_VREF_MV)
