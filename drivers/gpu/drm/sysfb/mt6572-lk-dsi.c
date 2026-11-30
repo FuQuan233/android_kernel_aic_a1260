@@ -1,26 +1,37 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Command transfers for a display pipeline still scanning out from LK's
- * framebuffer. LK provides the video timing and D-PHY setup.
+ * Panel control and scanout for a display pipeline initialized by LK.
+ * LK provides the video timing and D-PHY setup.
  */
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
+#include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/regmap.h>
+#include <linux/spinlock.h>
 #include <linux/suspend.h>
 #include <linux/timekeeping.h>
 
+#include <drm/drm_crtc.h>
+#include <drm/drm_device.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_panel.h>
+#include <drm/drm_vblank.h>
+
+#include "mt6572-lk-dsi.h"
 
 #define DSI_START		0x000
 #define DSI_INTEN		0x008
@@ -56,6 +67,7 @@
 #define OVL_L3_ADDR		0x0a0
 #define OVL_RDMA3_CTRL		0x120
 
+#define RDMA_INT_ENABLE		0x000
 #define RDMA_INT_STATUS		0x004
 #define RDMA_FRAME_START	BIT(1)
 #define RDMA_GLOBAL_CON		0x010
@@ -76,6 +88,8 @@
 #define DISP_MUTEX0_MOD		0x02c
 #define DISP_MUTEX0_SOF		0x030
 #define DISP_MUTEX_SOF_DSI	1
+#define FLIP_TIMEOUT_MS		75
+#define FRAME_PERIOD_SAMPLES	5
 
 #define MMSYS_CG0		0x100
 #define MMSYS_CG1		0x110
@@ -159,11 +173,246 @@ struct mt6572_lk_dsi {
 	struct drm_panel *panel;
 	struct mt6572_lk_dsi_context context;
 	resource_size_t scanout;
+	struct mutex flip_lock;
+	spinlock_t irq_lock;
+	struct completion flip_done;
+	struct completion period_done;
+	struct drm_crtc *crtc;
+	size_t buffer_stride;
+	u64 first_frame_ns;
+	u32 period_ns;
+	unsigned int period_samples;
+	unsigned int front;
+	int irq;
+	bool flip_pending;
+	bool vblank_enabled;
+	bool scanout_running;
 	ktime_t suspend_boot_offset;
 	bool command_mode;
 	bool video_ready;
 	bool suspended;
 };
+
+static void mt6572_lk_update_irq(struct mt6572_lk_dsi *dsi)
+{
+	if (dsi->scanout_running)
+		writel(dsi->flip_pending || dsi->vblank_enabled || dsi->period_samples ?
+		       RDMA_FRAME_START : 0,
+		       dsi->rdma + RDMA_INT_ENABLE);
+}
+
+static irqreturn_t mt6572_lk_frame_irq(int irq, void *data)
+{
+	struct mt6572_lk_dsi *dsi = data;
+	struct drm_crtc *crtc;
+	bool flipped = false;
+
+	spin_lock(&dsi->irq_lock);
+	if (!dsi->scanout_running ||
+	    !(readl(dsi->rdma + RDMA_INT_STATUS) & RDMA_FRAME_START)) {
+		spin_unlock(&dsi->irq_lock);
+		return IRQ_NONE;
+	}
+
+	writel((u32)~RDMA_FRAME_START, dsi->rdma + RDMA_INT_STATUS);
+	crtc = dsi->crtc;
+	if (dsi->period_samples == FRAME_PERIOD_SAMPLES)
+		dsi->first_frame_ns = ktime_get_ns();
+	if (dsi->period_samples && !--dsi->period_samples) {
+		dsi->period_ns = div_u64(ktime_get_ns() - dsi->first_frame_ns,
+					 FRAME_PERIOD_SAMPLES - 1);
+		mt6572_lk_update_irq(dsi);
+		complete(&dsi->period_done);
+	}
+
+	if (dsi->flip_pending &&
+	    !(readl(dsi->mutex + DISP_MUTEX0_LOCK) & DISP_MUTEX_ACQUIRED) &&
+	    !(readl(dsi->mutex + DISP_MUTEX_COMMIT) & DISP_MUTEX_OVL)) {
+		dsi->front ^= 1;
+		dsi->flip_pending = false;
+		mt6572_lk_update_irq(dsi);
+		flipped = true;
+	}
+	spin_unlock(&dsi->irq_lock);
+
+	drm_crtc_handle_vblank(crtc);
+	if (flipped)
+		complete_all(&dsi->flip_done);
+	return IRQ_HANDLED;
+}
+
+struct mt6572_lk_dsi *mt6572_lk_scanout_get(struct device *dev)
+{
+	struct device_node *node __free(device_node) = of_parse_phandle(dev->of_node, "display", 0);
+	struct platform_device *pdev;
+	struct mt6572_lk_dsi *dsi;
+
+	if (!of_device_is_compatible(node, "mediatek,mt6572-dsi-lk"))
+		return NULL;
+
+	pdev = of_find_device_by_node(node);
+	if (!pdev)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	if (device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
+		dsi = platform_get_drvdata(pdev);
+	else
+		dsi = NULL;
+	put_device(&pdev->dev);
+
+	if (!dsi || !READ_ONCE(dsi->video_ready))
+		return ERR_PTR(-EPROBE_DEFER);
+	return dsi;
+}
+EXPORT_SYMBOL_GPL(mt6572_lk_scanout_get);
+
+static void mt6572_lk_scanout_stop(struct mt6572_lk_dsi *dsi)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dsi->irq_lock, flags);
+	if (dsi->scanout_running) {
+		writel(0, dsi->rdma + RDMA_INT_ENABLE);
+		readl(dsi->rdma + RDMA_INT_ENABLE);
+		dsi->scanout_running = false;
+	}
+	spin_unlock_irqrestore(&dsi->irq_lock, flags);
+	synchronize_irq(dsi->irq);
+}
+
+static void mt6572_lk_scanout_start(struct mt6572_lk_dsi *dsi)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dsi->irq_lock, flags);
+	writel(0, dsi->rdma + RDMA_INT_STATUS);
+	dsi->scanout_running = true;
+	mt6572_lk_update_irq(dsi);
+	spin_unlock_irqrestore(&dsi->irq_lock, flags);
+}
+
+static void mt6572_lk_scanout_release(void *data)
+{
+	struct mt6572_lk_dsi *dsi = data;
+
+	mutex_lock(&dsi->flip_lock);
+	mt6572_lk_scanout_stop(dsi);
+	dsi->crtc = NULL;
+	dsi->vblank_enabled = false;
+	dsi->flip_pending = false;
+	complete_all(&dsi->flip_done);
+	mutex_unlock(&dsi->flip_lock);
+}
+
+int mt6572_lk_scanout_init(struct mt6572_lk_dsi *dsi, struct drm_crtc *crtc,
+			   const struct resource *mem, size_t buffer_size, u32 *period_ns)
+{
+	size_t stride = PAGE_ALIGN(buffer_size);
+	resource_size_t address;
+	unsigned long flags;
+
+	if (dsi->irq <= 0 || mem->start != dsi->scanout ||
+	    resource_size(mem) < stride || resource_size(mem) - stride < buffer_size ||
+	    mem->start > U32_MAX || stride > U32_MAX - mem->start)
+		return -EINVAL;
+
+	mutex_lock(&dsi->flip_lock);
+	address = readl(dsi->ovl + OVL_L3_ADDR);
+	if (dsi->crtc || (address != dsi->scanout && address != dsi->scanout + stride)) {
+		mutex_unlock(&dsi->flip_lock);
+		return -EBUSY;
+	}
+
+	dsi->front = address != dsi->scanout;
+	dsi->buffer_stride = stride;
+	dsi->crtc = crtc;
+	dsi->period_ns = 0;
+	dsi->period_samples = FRAME_PERIOD_SAMPLES;
+	reinit_completion(&dsi->period_done);
+	mt6572_lk_scanout_start(dsi);
+	if (!wait_for_completion_timeout(&dsi->period_done, msecs_to_jiffies(150))) {
+		spin_lock_irqsave(&dsi->irq_lock, flags);
+		dsi->period_samples = 0;
+		mt6572_lk_update_irq(dsi);
+		spin_unlock_irqrestore(&dsi->irq_lock, flags);
+	}
+	mutex_unlock(&dsi->flip_lock);
+
+	*period_ns = dsi->period_ns;
+	dev_info(dsi->host.dev,
+		 "RDMA frame IRQ, period %u ns, two scanout buffers at %#llx, %#llx\n",
+		 *period_ns, (u64)dsi->scanout, (u64)dsi->scanout + stride);
+	return devm_add_action_or_reset(crtc->dev->dev, mt6572_lk_scanout_release, dsi);
+}
+EXPORT_SYMBOL_GPL(mt6572_lk_scanout_init);
+
+int mt6572_lk_scanout_begin(struct mt6572_lk_dsi *dsi, size_t *offset)
+{
+	mutex_lock(&dsi->flip_lock);
+	if (!dsi->scanout_running) {
+		mutex_unlock(&dsi->flip_lock);
+		return -EHOSTDOWN;
+	}
+	if (!wait_for_completion_timeout(&dsi->flip_done, msecs_to_jiffies(FLIP_TIMEOUT_MS))) {
+		mutex_unlock(&dsi->flip_lock);
+		return -ETIMEDOUT;
+	}
+
+	*offset = (dsi->front ^ 1) * dsi->buffer_stride;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mt6572_lk_scanout_begin);
+
+int mt6572_lk_scanout_end(struct mt6572_lk_dsi *dsi, bool flip)
+{
+	unsigned long flags;
+	u32 status;
+	int ret = 0;
+
+	if (!flip)
+		goto unlock;
+
+	writel(DISP_MUTEX_REQUEST, dsi->mutex + DISP_MUTEX0_LOCK);
+	ret = readl_poll_timeout(dsi->mutex + DISP_MUTEX0_LOCK, status,
+				 status & DISP_MUTEX_ACQUIRED, 10, 50000);
+	if (ret) {
+		writel(0, dsi->mutex + DISP_MUTEX0_LOCK);
+		goto unlock;
+	}
+
+	reinit_completion(&dsi->flip_done);
+	spin_lock_irqsave(&dsi->irq_lock, flags);
+	/* Flush the write-combined back buffer before publishing its address. */
+	wmb();
+	writel(dsi->scanout + (dsi->front ^ 1) * dsi->buffer_stride, dsi->ovl + OVL_L3_ADDR);
+	dsi->flip_pending = true;
+	writel((u32)~RDMA_FRAME_START, dsi->rdma + RDMA_INT_STATUS);
+	writel(0, dsi->mutex + DISP_MUTEX0_LOCK);
+	mt6572_lk_update_irq(dsi);
+	spin_unlock_irqrestore(&dsi->irq_lock, flags);
+
+	if (!wait_for_completion_timeout(&dsi->flip_done, msecs_to_jiffies(FLIP_TIMEOUT_MS)))
+		ret = -ETIMEDOUT;
+
+unlock:
+	mutex_unlock(&dsi->flip_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt6572_lk_scanout_end);
+
+void mt6572_lk_scanout_vblank(struct mt6572_lk_dsi *dsi, bool enable)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dsi->irq_lock, flags);
+	/* Do not deliver an old frame that arrived while the IRQ was masked. */
+	if (enable && !dsi->flip_pending && dsi->scanout_running)
+		writel((u32)~RDMA_FRAME_START, dsi->rdma + RDMA_INT_STATUS);
+	dsi->vblank_enabled = enable;
+	mt6572_lk_update_irq(dsi);
+	spin_unlock_irqrestore(&dsi->irq_lock, flags);
+}
+EXPORT_SYMBOL_GPL(mt6572_lk_scanout_vblank);
 
 static int mt6572_lk_dsi_stop_at_frame_end(void __iomem *regs, u32 mode)
 {
@@ -380,7 +629,7 @@ restore:
 
 	/* Keep LK's backlight level when resuming the firmware scanout. */
 	dsi->panel = panel;
-	dsi->video_ready = true;
+	WRITE_ONCE(dsi->video_ready, true);
 	dev_info(host->dev, "Panel initialized, LK video mode resumed\n");
 	return 0;
 }
@@ -391,7 +640,7 @@ static int mt6572_lk_dsi_detach(struct mipi_dsi_host *host,
 	struct mt6572_lk_dsi *dsi = container_of(host, struct mt6572_lk_dsi, host);
 
 	/* Leave the firmware video pipeline running when the client unbinds. */
-	dsi->video_ready = false;
+	WRITE_ONCE(dsi->video_ready, false);
 	dsi->panel = NULL;
 	return 0;
 }
@@ -490,7 +739,7 @@ static int mt6572_lk_dsi_phy_resume(struct mt6572_lk_dsi *dsi)
 	return 0;
 }
 
-static int mt6572_lk_dsi_suspend_late(struct device *dev)
+static int mt6572_lk_dsi_suspend_display(struct device *dev)
 {
 	struct mt6572_lk_dsi *dsi = dev_get_drvdata(dev);
 	struct mt6572_lk_dsi_context *ctx = &dsi->context;
@@ -567,7 +816,7 @@ restart:
 	return ret;
 }
 
-static int mt6572_lk_dsi_resume_early(struct device *dev)
+static int mt6572_lk_dsi_resume_display(struct device *dev)
 {
 	struct mt6572_lk_dsi *dsi = dev_get_drvdata(dev);
 	struct mt6572_lk_dsi_context *ctx = &dsi->context;
@@ -631,6 +880,41 @@ static int mt6572_lk_dsi_resume_early(struct device *dev)
 
 	dev_info_once(dev, "Restored LK display pipeline after power loss\n");
 	return 0;
+}
+
+static int mt6572_lk_dsi_suspend_late(struct device *dev)
+{
+	struct mt6572_lk_dsi *dsi = dev_get_drvdata(dev);
+	int ret;
+
+	mutex_lock(&dsi->flip_lock);
+	if (dsi->crtc) {
+		if (!wait_for_completion_timeout(&dsi->flip_done,
+						 msecs_to_jiffies(FLIP_TIMEOUT_MS))) {
+			mutex_unlock(&dsi->flip_lock);
+			return -ETIMEDOUT;
+		}
+		mt6572_lk_scanout_stop(dsi);
+	}
+
+	ret = mt6572_lk_dsi_suspend_display(dev);
+	if (dsi->crtc && (ret || !dsi->suspended))
+		mt6572_lk_scanout_start(dsi);
+	mutex_unlock(&dsi->flip_lock);
+	return ret;
+}
+
+static int mt6572_lk_dsi_resume_early(struct device *dev)
+{
+	struct mt6572_lk_dsi *dsi = dev_get_drvdata(dev);
+	int ret;
+
+	mutex_lock(&dsi->flip_lock);
+	ret = mt6572_lk_dsi_resume_display(dev);
+	if (dsi->crtc && !ret && !dsi->scanout_running)
+		mt6572_lk_scanout_start(dsi);
+	mutex_unlock(&dsi->flip_lock);
+	return ret;
 }
 
 static int mt6572_lk_dsi_prepare(struct device *dev)
@@ -710,6 +994,12 @@ static int mt6572_lk_dsi_probe(struct platform_device *pdev)
 	if (!dsi)
 		return -ENOMEM;
 
+	mutex_init(&dsi->flip_lock);
+	spin_lock_init(&dsi->irq_lock);
+	init_completion(&dsi->flip_done);
+	init_completion(&dsi->period_done);
+	complete_all(&dsi->flip_done);
+
 	dsi->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(dsi->regs))
 		return PTR_ERR(dsi->regs);
@@ -755,6 +1045,20 @@ static int mt6572_lk_dsi_probe(struct platform_device *pdev)
 		dsi->mipitx = devm_platform_ioremap_resource_byname(pdev, "mipitx");
 		if (IS_ERR(dsi->mipitx))
 			return PTR_ERR(dsi->mipitx);
+	}
+
+	if (of_property_present(dev->of_node, "interrupts")) {
+		if (!dsi->rdma)
+			return -EINVAL;
+		dsi->irq = platform_get_irq(pdev, 0);
+		if (dsi->irq < 0)
+			return dsi->irq;
+
+		writel(0, dsi->rdma + RDMA_INT_ENABLE);
+		writel(0, dsi->rdma + RDMA_INT_STATUS);
+		ret = devm_request_irq(dev, dsi->irq, mt6572_lk_frame_irq, 0, "mt6572-rdma", dsi);
+		if (ret)
+			return dev_err_probe(dev, ret, "Cannot request RDMA frame interrupt\n");
 	}
 
 	platform_set_drvdata(pdev, dsi);

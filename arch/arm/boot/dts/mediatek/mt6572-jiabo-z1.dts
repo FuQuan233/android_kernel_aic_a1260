@@ -99,6 +99,7 @@
 		/* LK scans the top OVL layer from this RGB565 buffer. */
 		framebuffer {
 			compatible = "simple-framebuffer";
+			display = <&lk_dsi>;
 			memory-region = <&lk_scanout>;
 			width = <240>;
 			height = <320>;
@@ -312,13 +313,14 @@
 		#reset-cells = <1>;
 	};
 
-	dsi@1400c000 {
+	lk_dsi: dsi@1400c000 {
 		compatible = "mediatek,mt6572-dsi-lk";
 		reg = <0x1400c000 0x1000>, <0x14007000 0x1000>,
 		      <0x1400e000 0x1000>, <0x14008000 0x1000>,
 		      <0x10011000 0x100>, <0x1400b000 0x1000>,
 		      <0x1400a000 0x1000>;
 		reg-names = "dsi", "ovl", "mutex", "rdma", "mipitx", "color", "bls";
+		interrupts = <GIC_SPI 100 IRQ_TYPE_LEVEL_LOW>;
 		memory-region = <&lk_scanout>;
 		mediatek,mmsys = <&mmclk>;
 		clocks = <&mmclk CLK_MM_SMI_LARB0>;

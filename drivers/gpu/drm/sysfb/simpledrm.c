@@ -2,6 +2,7 @@
 
 #include <linux/aperture.h>
 #include <linux/clk.h>
+#include <linux/dma-fence.h>
 #include <linux/of_clk.h>
 #include <linux/minmax.h>
 #include <linux/of_reserved_mem.h>
@@ -18,6 +19,7 @@
 #include <drm/drm_device.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_fbdev_shmem.h>
+#include <drm/drm_format_helper.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
@@ -25,8 +27,10 @@
 #include <drm/drm_managed.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_vblank.h>
 
 #include "drm_sysfb_helper.h"
+#include "mt6572-lk-dsi.h"
 
 #define DRIVER_NAME	"simpledrm"
 #define DRIVER_DESC	"DRM driver for simple-framebuffer platform devices"
@@ -202,6 +206,8 @@ simplefb_get_memory_of(struct drm_device *dev, struct device_node *of_node)
 
 struct simpledrm_device {
 	struct drm_sysfb_device sysfb;
+	struct mt6572_lk_dsi *lk_scanout;
+	int flip_error;
 
 	/* clocks */
 #if defined CONFIG_OF && defined CONFIG_COMMON_CLK
@@ -584,6 +590,177 @@ static const struct drm_mode_config_funcs simpledrm_mode_config_funcs = {
 	DRM_SYSFB_MODE_CONFIG_FUNCS,
 };
 
+static void simpledrm_lk_update(struct drm_plane *plane, struct drm_framebuffer *fb,
+				struct drm_plane_state *plane_state)
+{
+	struct drm_device *dev = plane->dev;
+	struct simpledrm_device *sdev = container_of(dev, struct simpledrm_device, sysfb.dev);
+	struct drm_sysfb_device *sysfb = &sdev->sysfb;
+	struct iosys_map dst = sysfb->fb_addr;
+	size_t offset;
+	int idx, ret;
+
+	if (!drm_dev_enter(dev, &idx))
+		return;
+
+	ret = mt6572_lk_scanout_begin(sdev->lk_scanout, &offset);
+	if (ret)
+		goto out;
+	iosys_map_incr(&dst, offset);
+
+	if (fb) {
+		struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(plane_state);
+		struct drm_rect src;
+
+		ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
+		if (!ret) {
+			/* The two buffers may have different damage histories. */
+			drm_rect_fp_to_int(&src, &plane_state->src);
+			ret = drm_fb_blit(&dst, &sysfb->fb_pitch, sysfb->fb_format->format,
+					  shadow->data, fb, &src, &shadow->fmtcnv_state);
+			drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
+		}
+	} else {
+		iosys_map_memset(&dst, 0, 0, (size_t)sysfb->fb_pitch * sysfb->fb_mode.vdisplay);
+	}
+
+	if (ret)
+		mt6572_lk_scanout_end(sdev->lk_scanout, false);
+	else
+		ret = mt6572_lk_scanout_end(sdev->lk_scanout, true);
+
+out:
+	drm_dev_exit(idx);
+	if (ret) {
+		sdev->flip_error = ret;
+		drm_err_ratelimited(dev, "LK scanout update failed: %pe\n", ERR_PTR(ret));
+	}
+}
+
+static void simpledrm_lk_atomic_update(struct drm_plane *plane, struct drm_atomic_state *state)
+{
+	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+
+	if (new_state->visible)
+		simpledrm_lk_update(plane, new_state->fb, new_state);
+}
+
+static void simpledrm_lk_atomic_disable(struct drm_plane *plane, struct drm_atomic_state *state)
+{
+	simpledrm_lk_update(plane, NULL, NULL);
+}
+
+static int simpledrm_lk_plane_check(struct drm_plane *plane, struct drm_atomic_state *state)
+{
+	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc *crtc = new_state->crtc;
+
+	/* HWC can turn off the CRTC with its last plane still attached. */
+	if (crtc && !drm_atomic_get_new_crtc_state(state, crtc)->active) {
+		new_state->visible = false;
+		return 0;
+	}
+
+	return drm_sysfb_plane_helper_atomic_check(plane, state);
+}
+
+static const struct drm_plane_helper_funcs simpledrm_lk_plane_helper_funcs = {
+	DRM_GEM_SHADOW_PLANE_HELPER_FUNCS,
+	.atomic_check = simpledrm_lk_plane_check,
+	.atomic_update = simpledrm_lk_atomic_update,
+	.atomic_disable = simpledrm_lk_atomic_disable,
+};
+
+static int simpledrm_lk_enable_vblank(struct drm_crtc *crtc)
+{
+	struct simpledrm_device *sdev = container_of(crtc, struct simpledrm_device, crtc);
+	int idx;
+
+	if (!drm_dev_enter(crtc->dev, &idx))
+		return -ENODEV;
+	mt6572_lk_scanout_vblank(sdev->lk_scanout, true);
+	drm_dev_exit(idx);
+	return 0;
+}
+
+static void simpledrm_lk_disable_vblank(struct drm_crtc *crtc)
+{
+	struct simpledrm_device *sdev = container_of(crtc, struct simpledrm_device, crtc);
+	int idx;
+
+	if (!drm_dev_enter(crtc->dev, &idx))
+		return;
+	mt6572_lk_scanout_vblank(sdev->lk_scanout, false);
+	drm_dev_exit(idx);
+}
+
+static void simpledrm_lk_crtc_enable(struct drm_crtc *crtc, struct drm_atomic_state *state)
+{
+	drm_crtc_vblank_on(crtc);
+}
+
+static void simpledrm_lk_crtc_disable(struct drm_crtc *crtc, struct drm_atomic_state *state)
+{
+	drm_crtc_vblank_off(crtc);
+}
+
+static int simpledrm_lk_crtc_check(struct drm_crtc *crtc, struct drm_atomic_state *state)
+{
+	/* HWC can remove the primary plane while turning the display off. */
+	if (!drm_atomic_get_new_crtc_state(state, crtc)->active)
+		return 0;
+
+	return drm_sysfb_crtc_helper_atomic_check(crtc, state);
+}
+
+static const struct drm_crtc_helper_funcs simpledrm_lk_crtc_helper_funcs = {
+	.mode_valid = drm_sysfb_crtc_helper_mode_valid,
+	.atomic_check = simpledrm_lk_crtc_check,
+	.atomic_enable = simpledrm_lk_crtc_enable,
+	.atomic_disable = simpledrm_lk_crtc_disable,
+};
+
+static const struct drm_crtc_funcs simpledrm_lk_crtc_funcs = {
+	DRM_SYSFB_CRTC_FUNCS,
+	.destroy = drm_crtc_cleanup,
+	.enable_vblank = simpledrm_lk_enable_vblank,
+	.disable_vblank = simpledrm_lk_disable_vblank,
+};
+
+static void simpledrm_lk_commit_tail(struct drm_atomic_state *state)
+{
+	struct drm_device *dev = state->dev;
+	struct simpledrm_device *sdev = container_of(dev, struct simpledrm_device, sysfb.dev);
+	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, &sdev->crtc);
+	unsigned long flags;
+
+	sdev->flip_error = 0;
+	drm_atomic_helper_commit_modeset_disables(dev, state);
+	drm_atomic_helper_commit_planes(dev, state, 0);
+	drm_atomic_helper_commit_modeset_enables(dev, state);
+
+	/* Plane updates already waited for the hardware to latch the new frame. */
+	if (crtc_state) {
+		spin_lock_irqsave(&dev->event_lock, flags);
+		if (crtc_state->event) {
+			struct dma_fence *fence = crtc_state->event->base.fence;
+
+			if (sdev->flip_error && fence)
+				dma_fence_set_error(fence, sdev->flip_error);
+			drm_crtc_send_vblank_event(&sdev->crtc, crtc_state->event);
+			crtc_state->event = NULL;
+		}
+		spin_unlock_irqrestore(&dev->event_lock, flags);
+	}
+
+	drm_atomic_helper_commit_hw_done(state);
+	drm_atomic_helper_cleanup_planes(dev, state);
+}
+
+static const struct drm_mode_config_helper_funcs simpledrm_lk_mode_config_helper_funcs = {
+	.atomic_commit_tail = simpledrm_lk_commit_tail,
+};
+
 /*
  * Init / Cleanup
  */
@@ -615,6 +792,9 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 	sysfb = &sdev->sysfb;
 	dev = &sysfb->dev;
 	platform_set_drvdata(pdev, sdev);
+	sdev->lk_scanout = mt6572_lk_scanout_get(&pdev->dev);
+	if (IS_ERR(sdev->lk_scanout))
+		return ERR_CAST(sdev->lk_scanout);
 
 	/*
 	 * Hardware settings
@@ -750,9 +930,10 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 	max_width = max_t(unsigned long, width, DRM_SHADOW_PLANE_MAX_WIDTH);
 	max_height = max_t(unsigned long, height, DRM_SHADOW_PLANE_MAX_HEIGHT);
 
-	dev->mode_config.min_width = width;
+	/* Android imports layer buffers before deciding how to compose them. */
+	dev->mode_config.min_width = sdev->lk_scanout ? 1 : width;
 	dev->mode_config.max_width = max_width;
-	dev->mode_config.min_height = height;
+	dev->mode_config.min_height = sdev->lk_scanout ? 1 : height;
 	dev->mode_config.max_height = max_height;
 	dev->mode_config.preferred_depth = format->depth;
 	dev->mode_config.funcs = &simpledrm_mode_config_funcs;
@@ -774,17 +955,39 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 				       DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (ret)
 		return ERR_PTR(ret);
-	drm_plane_helper_add(primary_plane, &simpledrm_primary_plane_helper_funcs);
+	drm_plane_helper_add(primary_plane, sdev->lk_scanout ? &simpledrm_lk_plane_helper_funcs :
+			     &simpledrm_primary_plane_helper_funcs);
 	drm_plane_enable_fb_damage_clips(primary_plane);
 
 	/* CRTC */
 
 	crtc = &sdev->crtc;
 	ret = drm_crtc_init_with_planes(dev, crtc, primary_plane, NULL,
+					sdev->lk_scanout ? &simpledrm_lk_crtc_funcs :
 					&simpledrm_crtc_funcs, NULL);
 	if (ret)
 		return ERR_PTR(ret);
-	drm_crtc_helper_add(crtc, &simpledrm_crtc_helper_funcs);
+	drm_crtc_helper_add(crtc, sdev->lk_scanout ? &simpledrm_lk_crtc_helper_funcs :
+			    &simpledrm_crtc_helper_funcs);
+
+	if (sdev->lk_scanout) {
+		struct drm_display_mode *mode = &sysfb->fb_mode;
+		u32 period_ns;
+
+		if (!mem || sysfb->fb_format->format != DRM_FORMAT_RGB565)
+			return ERR_PTR(-EINVAL);
+		ret = drm_vblank_init(dev, 1);
+		if (ret)
+			return ERR_PTR(ret);
+		ret = mt6572_lk_scanout_init(sdev->lk_scanout, crtc, mem, (size_t)height * stride,
+					    &period_ns);
+		if (ret)
+			return ERR_PTR(ret);
+		if (period_ns)
+			mode->clock = DIV_ROUND_CLOSEST_ULL((u64)mode->htotal * mode->vtotal *
+							   NSEC_PER_MSEC, period_ns);
+		dev->mode_config.helper_private = &simpledrm_lk_mode_config_helper_funcs;
+	}
 
 	/* Encoder */
 
