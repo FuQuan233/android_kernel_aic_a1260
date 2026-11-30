@@ -60,6 +60,10 @@ properties:
     maxItems: 1
     description: Framebuffer region shared with the Linux scanout driver
 
+  interrupts:
+    maxItems: 1
+    description: Display RDMA frame interrupt
+
   mediatek,mmsys:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: MMSYS routing and firmware clock gate registers
