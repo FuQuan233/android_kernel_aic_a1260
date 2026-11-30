@@ -17,11 +17,13 @@ properties:
     items:
       - description: Decoder register bank
       - description: Encoder register bank
+      - description: Four read-only chip identification registers required by the codec
 
   reg-names:
     items:
       - const: vdec
       - const: venc
+      - const: chip-id
 
   interrupts:
     items:

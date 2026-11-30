@@ -158,4 +158,19 @@ struct mt6580_vcodec_caps {
 #define MT6580_VCODEC_GET_CAPS \
 	_IOR('V', 0x88, struct mt6580_vcodec_caps)
 
+/*
+ * MT6572 legacy libraries need the four chip identification words, and
+ * access registers during setup and teardown as well as during jobs.
+ * PREPARE is a nonblocking, exclusive power hold for this open file.
+ * UNPREPARE or closing the file drops that hold. The separate job hold
+ * still covers an in-flight DMA operation after UNPREPARE.
+ */
+struct mt6572_vcodec_chip_id {
+	__u32 words[4];
+};
+
+#define MT6572_VCODEC_GET_CHIP_ID _IOR('V', 0x89, struct mt6572_vcodec_chip_id)
+#define MT6572_VCODEC_PREPARE _IO('V', 0x8a)
+#define MT6572_VCODEC_UNPREPARE _IO('V', 0x8b)
+
 #endif /* _UAPI_LINUX_MT6580_VCODEC_H */

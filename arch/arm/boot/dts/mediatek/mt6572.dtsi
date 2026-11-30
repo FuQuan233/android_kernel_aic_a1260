@@ -127,8 +127,9 @@
 
 		vcodec: video-codec@14017000 {
 			compatible = "mediatek,mt6572-vcodec";
-			reg = <0x14017000 0x1000>, <0x14016000 0x1000>;
-			reg-names = "vdec", "venc";
+			reg = <0x14017000 0x1000>, <0x14016000 0x1000>,
+			      <0x08000000 0x10>;
+			reg-names = "vdec", "venc", "chip-id";
 			interrupts = <GIC_SPI 110 IRQ_TYPE_LEVEL_LOW>,
 				     <GIC_SPI 111 IRQ_TYPE_LEVEL_LOW>;
 			interrupt-names = "vdec", "venc";

@@ -86,6 +86,7 @@ struct vc_device {
 	struct mutex job_lock;
 	wait_queue_head_t job_idle;
 	struct vc_job *owner;
+	struct vc_file *prepare_owner;
 	struct vc_job *quarantined_job;
 	bool faulted;
 	struct notifier_block power_notifier;
@@ -100,6 +101,8 @@ struct vc_device {
 	bool mt6572;
 	struct clk *clock;
 	struct wakeup_source *wake;
+	struct wakeup_source *prepare_wake;
+	struct mt6572_vcodec_chip_id chip_id;
 	int irq[VC_ENGINE_COUNT];
 	u32 ports;
 	atomic64_t jobs;
@@ -669,7 +672,7 @@ static int vc_acquire_job(struct vc_file *ctx,
 			ret = vc->faulted ? -EIO : -ENODEV;
 			goto unlock;
 		}
-		if (!vc->owner)
+		if (!vc->owner && (!vc->prepare_owner || vc->prepare_owner == ctx))
 			break;
 		mutex_unlock(&vc->job_lock);
 		if (!request->timeout_ms)
@@ -678,7 +681,10 @@ static int vc_acquire_job(struct vc_file *ctx,
 		if (remaining <= 0)
 			return -ETIMEDOUT;
 		remaining = wait_event_interruptible_timeout(vc->job_idle,
-			!READ_ONCE(vc->owner) || READ_ONCE(vc->removing),
+			(!READ_ONCE(vc->owner) &&
+			 (!READ_ONCE(vc->prepare_owner) ||
+			  READ_ONCE(vc->prepare_owner) == ctx)) ||
+			 READ_ONCE(vc->removing),
 			remaining);
 		if (remaining < 0)
 			return remaining;
@@ -927,6 +933,59 @@ static long vc_get_caps(struct vc_file *ctx, void __user *user)
 	return copy_to_user(user, &caps, sizeof(caps)) ? -EFAULT : 0;
 }
 
+static int vc_prepare(struct vc_file *ctx)
+{
+	struct vc_device *vc = ctx->vc;
+	int ret;
+
+	mutex_lock(&vc->job_lock);
+	if (READ_ONCE(vc->removing) || vc->faulted) {
+		ret = vc->faulted ? -EIO : -ENODEV;
+		goto unlock;
+	}
+	if (vc->prepare_owner == ctx) {
+		ret = -EALREADY;
+		goto unlock;
+	}
+	if (vc->prepare_owner || (vc->owner && vc->owner->ctx != ctx)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	__pm_stay_awake(vc->prepare_wake);
+	ret = pm_runtime_resume_and_get(vc->dev);
+	if (ret < 0)
+		goto relax;
+	ret = clk_prepare_enable(vc->clock);
+	if (ret) {
+		pm_runtime_put_sync_suspend(vc->dev);
+		goto relax;
+	}
+	WRITE_ONCE(vc->prepare_owner, ctx);
+	goto unlock;
+relax:
+	__pm_relax(vc->prepare_wake);
+unlock:
+	mutex_unlock(&vc->job_lock);
+	return ret;
+}
+
+static int vc_unprepare(struct vc_file *ctx)
+{
+	struct vc_device *vc = ctx->vc;
+	int ret = 0;
+
+	mutex_lock(&vc->job_lock);
+	if (vc->prepare_owner == ctx) {
+		clk_disable_unprepare(vc->clock);
+		ret = pm_runtime_put_sync_suspend(vc->dev);
+		__pm_relax(vc->prepare_wake);
+		WRITE_ONCE(vc->prepare_owner, NULL);
+		wake_up_all(&vc->job_idle);
+	}
+	mutex_unlock(&vc->job_lock);
+	return ret < 0 ? ret : 0;
+}
+
 static long vc_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct vc_file *ctx = file->private_data;
@@ -938,6 +997,17 @@ static long vc_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	if (cmd == MT6580_VCODEC_GET_CAPS)
 		return vc_get_caps(ctx, user);
+	if (ctx->vc->mt6572) {
+		switch (cmd) {
+		case MT6572_VCODEC_GET_CHIP_ID:
+			return copy_to_user(user, &ctx->vc->chip_id,
+					    sizeof(ctx->vc->chip_id)) ? -EFAULT : 0;
+		case MT6572_VCODEC_PREPARE:
+			return vc_prepare(ctx);
+		case MT6572_VCODEC_UNPREPARE:
+			return vc_unprepare(ctx);
+		}
+	}
 	if (cmd == MT6580_VCODEC_OAL_BIND || cmd == MT6580_VCODEC_OAL_UNBIND ||
 	    cmd == MT6580_VCODEC_JOB_ACQUIRE || cmd == MT6580_VCODEC_JOB_WAIT ||
 	    cmd == MT6580_VCODEC_JOB_RELEASE)
@@ -1193,6 +1263,8 @@ static int vc_release(struct inode *inode, struct file *file)
 	unsigned long id;
 
 	vc_close_jobs(ctx);
+	if (ctx->vc->mt6572)
+		vc_unprepare(ctx);
 	mutex_lock(&ctx->lock);
 	xa_for_each(&ctx->buffers, id, buf) {
 		xa_erase(&ctx->buffers, id);
@@ -1303,6 +1375,26 @@ static int vc_probe(struct platform_device *pdev)
 	vc->aux_regs = devm_ioremap_resource(dev, resource);
 	if (IS_ERR(vc->aux_regs))
 		return PTR_ERR(vc->aux_regs);
+	if (mt6572) {
+		void __iomem *chip_id;
+
+		resource = platform_get_resource_byname(pdev, IORESOURCE_MEM, "chip-id");
+		if (!resource || resource->start != 0x08000000 ||
+		    resource_size(resource) != sizeof(vc->chip_id.words))
+			return dev_err_probe(dev, -EINVAL, "Invalid chip ID resource\n");
+		chip_id = devm_ioremap_resource(dev, resource);
+		if (IS_ERR(chip_id))
+			return PTR_ERR(chip_id);
+		for (int i = 0; i < ARRAY_SIZE(vc->chip_id.words); i++)
+			vc->chip_id.words[i] = readl(chip_id + i * sizeof(u32));
+
+		vc->prepare_wake = wakeup_source_register(dev, "mt6572-vcodec-prepare");
+		if (!vc->prepare_wake)
+			return -ENOMEM;
+		ret = devm_add_action_or_reset(dev, vc_wakeup_unregister, vc->prepare_wake);
+		if (ret)
+			return ret;
+	}
 	vc->clock = devm_clk_get(dev, "vcodec");
 	if (IS_ERR(vc->clock))
 		return dev_err_probe(dev, PTR_ERR(vc->clock), "Missing VCODEC gate\n");
