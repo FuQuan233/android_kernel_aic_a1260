@@ -41,6 +41,9 @@ properties:
       - description: Display overlay registers for the LK framebuffer handoff
       - description: Display mutex registers for committing overlay changes
       - description: Display RDMA registers for completing LK direct-link setup
+      - description: MIPI transmitter analog and PLL registers
+      - description: Display color processing registers
+      - description: Display backlight system registers in the scanout path
 
   reg-names:
     minItems: 3
@@ -49,10 +52,29 @@ properties:
       - const: ovl
       - const: mutex
       - const: rdma
+      - const: mipitx
+      - const: color
+      - const: bls
 
   memory-region:
     maxItems: 1
     description: Framebuffer region shared with the Linux scanout driver
+
+  mediatek,mmsys:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: MMSYS routing and firmware clock gate registers
+
+  clocks:
+    maxItems: 1
+
+  clock-names:
+    const: smi
+
+  power-domains:
+    maxItems: 1
+
+dependencies:
+  mediatek,mmsys: [reg-names, clocks, clock-names, power-domains]
 
 required:
   - compatible

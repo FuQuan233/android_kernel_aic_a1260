@@ -5,8 +5,10 @@
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
+#include <linux/mfd/mt6323/charger.h>
 #include <linux/mfd/mt6323/registers.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -817,6 +819,23 @@ static int mt6323_charger_resume(struct device *dev)
 
 static DEFINE_SIMPLE_DEV_PM_OPS(mt6323_charger_pm_ops, mt6323_charger_suspend,
 				mt6323_charger_resume);
+
+/* Called from USB late suspend, after the charger has armed CHRDET. */
+bool mt6323_charger_usb_sleep_ready(struct device *dev)
+{
+	struct mt6323_charger *chg = dev_get_drvdata(dev);
+	struct irq_data *irq;
+	unsigned int input;
+
+	if (!chg || chg->irq <= 0)
+		return false;
+
+	irq = irq_get_irq_data(chg->irq);
+	return irq && irqd_is_wakeup_set(irq) &&
+		!regmap_read(chg->map, MT6323_CHR_CON0, &input) &&
+		!(input & MT6323_CHRDET);
+}
+EXPORT_SYMBOL_GPL(mt6323_charger_usb_sleep_ready);
 
 static irqreturn_t mt6323_charger_irq_thread(int irq, void *data)
 {

@@ -1154,6 +1154,15 @@ static const struct scp_domain_data scp_domain_data_mt6572[] = {
 		.bus_prot_mask = GENMASK(10, 7),
 		.caps = MTK_SCPD_KEEP_BOOT_STATE,
 	},
+	[MT6572_POWER_DOMAIN_DISP] = {
+		.name = "disp",
+		.sta_mask = PWR_STATUS_DISP,
+		.ctl_offs = SPM_DIS_PWR_CON,
+		/* MT6572 DISP uses the domain status, without a separate SRAM ACK. */
+		.sram_pdn_bits = GENMASK(11, 8),
+		.bus_prot_mask = BIT(11),
+		.caps = MTK_SCPD_KEEP_BOOT_STATE,
+	},
 };
 
 static const struct scp_soc_data mt6572_data = {

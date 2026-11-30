@@ -231,7 +231,7 @@
 		reg = <0x1000f000 0x1000>;
 		reg-names = "pwrap";
 
-		charger {
+		charger: charger {
 			compatible = "jiabo,z1-mt6323-charger";
 			interrupt-parent = <&pmic>;
 			interrupts = <10 IRQ_TYPE_NONE>; /* CHRDET */
@@ -306,9 +306,15 @@
 	dsi@1400c000 {
 		compatible = "mediatek,mt6572-dsi-lk";
 		reg = <0x1400c000 0x1000>, <0x14007000 0x1000>,
-		      <0x1400e000 0x1000>, <0x14008000 0x1000>;
-		reg-names = "dsi", "ovl", "mutex", "rdma";
+		      <0x1400e000 0x1000>, <0x14008000 0x1000>,
+		      <0x10011000 0x100>, <0x1400b000 0x1000>,
+		      <0x1400a000 0x1000>;
+		reg-names = "dsi", "ovl", "mutex", "rdma", "mipitx", "color", "bls";
 		memory-region = <&lk_scanout>;
+		mediatek,mmsys = <&mmclk>;
+		clocks = <&mmclk CLK_MM_SMI_LARB0>;
+		clock-names = "smi";
+		power-domains = <&scpsys MT6572_POWER_DOMAIN_DISP>;
 		#address-cells = <1>;
 		#size-cells = <0>;
 
@@ -333,22 +339,27 @@
 };
 
 &larb0 {
+	power-domains = <&scpsys MT6572_POWER_DOMAIN_DISP>;
 	status = "okay";
 };
 
 &m4u {
+	power-domains = <&scpsys MT6572_POWER_DOMAIN_DISP>;
 	status = "okay";
 };
 
 &mmclk {
+	power-domains = <&scpsys MT6572_POWER_DOMAIN_DISP>;
 	status = "okay";
 };
 
 &smi_common {
+	power-domains = <&scpsys MT6572_POWER_DOMAIN_DISP>;
 	status = "okay";
 };
 
 &vcodec {
+	power-domains = <&scpsys MT6572_POWER_DOMAIN_DISP>;
 	status = "okay";
 };
 
@@ -527,6 +538,8 @@
 };
 
 &usb {
+	compatible = "mediatek,mt6572-musb", "mediatek,mtk-musb";
+	mediatek,vbus-wakeup = <&charger>;
 	dr_mode = "peripheral";
 	status = "okay";
 };

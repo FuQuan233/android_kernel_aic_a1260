@@ -1340,6 +1340,8 @@ static int mtk_thermal_suspend(struct device *dev)
 		writel(0, mt->thermal_base + TEMP_MONCTL0);
 		writel(readl(mt->apmixed_base + APMIXED_SYS_TS_CON0) | GENMASK(7, 6),
 		       mt->apmixed_base + APMIXED_SYS_TS_CON0);
+		clk_disable(mt->clk_peri_therm);
+		clk_disable(mt->clk_auxadc);
 		return 0;
 	}
 	if (!mt->conf->mt6580)
@@ -1363,10 +1365,20 @@ static int mtk_thermal_suspend(struct device *dev)
 static int mtk_thermal_resume(struct device *dev)
 {
 	struct mtk_thermal *mt = dev_get_drvdata(dev);
+	int ret;
 
 	if (mt->conf->mt6580)
 		mt6580_thermal_start(mt);
 	else if (mt->conf->version == MTK_THERMAL_MT6572) {
+		ret = clk_enable(mt->clk_auxadc);
+		if (ret)
+			return ret;
+
+		ret = clk_enable(mt->clk_peri_therm);
+		if (ret) {
+			clk_disable(mt->clk_auxadc);
+			return ret;
+		}
 		mtk_thermal_turn_on_buffer(mt, mt->apmixed_base);
 		mtk_thermal_init_bank(mt, 0, mt->apmixed_phys_base, mt->auxadc_phys_base, 0);
 	}

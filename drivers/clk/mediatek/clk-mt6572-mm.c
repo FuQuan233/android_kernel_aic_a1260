@@ -15,11 +15,11 @@ static const struct mtk_gate_regs mt6572_mm_regs = {
 };
 
 static const struct mtk_gate mt6572_mm_gates[] = {
-	/* LK scanout uses both SMI gates even when no Linux client is active. */
+	/* Keep the LK scanout running until the display driver takes over. */
 	GATE_MTK_FLAGS(CLK_MM_SMI_COMMON, "mt6572_smi_common", NULL,
-		       &mt6572_mm_regs, 0, &mtk_clk_gate_ops_setclr, CLK_IS_CRITICAL),
+		       &mt6572_mm_regs, 0, &mtk_clk_gate_ops_setclr, CLK_IGNORE_UNUSED),
 	GATE_MTK_FLAGS(CLK_MM_SMI_LARB0, "mt6572_smi_larb0", "mt6572_smi_common",
-		       &mt6572_mm_regs, 1, &mtk_clk_gate_ops_setclr, CLK_IS_CRITICAL),
+		       &mt6572_mm_regs, 1, &mtk_clk_gate_ops_setclr, CLK_IGNORE_UNUSED),
 	GATE_MTK(CLK_MM_VCODEC, "mt6572_vcodec", "mt6572_smi_larb0", &mt6572_mm_regs,
 		 19, &mtk_clk_gate_ops_setclr),
 };

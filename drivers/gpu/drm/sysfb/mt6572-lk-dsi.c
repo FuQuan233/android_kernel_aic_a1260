@@ -5,13 +5,17 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/regmap.h>
 #include <linux/suspend.h>
 #include <linux/timekeeping.h>
 
@@ -50,7 +54,10 @@
 #define OVL_L3_SRC_SIZE		0x098
 #define OVL_L3_OFFSET		0x09c
 #define OVL_L3_ADDR		0x0a0
+#define OVL_RDMA3_CTRL		0x120
 
+#define RDMA_INT_STATUS		0x004
+#define RDMA_FRAME_START	BIT(1)
 #define RDMA_GLOBAL_CON		0x010
 #define RDMA_ENGINE_EN		BIT(0)
 #define RDMA_MEMORY_MODE	BIT(1)
@@ -70,16 +77,92 @@
 #define DISP_MUTEX0_SOF		0x030
 #define DISP_MUTEX_SOF_DSI	1
 
+#define MMSYS_CG0		0x100
+#define MMSYS_CG1		0x110
+/* Bits 0, 1 and 19 in CG0 belong to the Linux clock provider. */
+#define MMSYS_CG0_FIRMWARE	(GENMASK(21, 2) & ~BIT(19))
+#define MMSYS_CG1_FIRMWARE	GENMASK(6, 0)
+
+#define MIPITX_LDO		0x000
+#define MIPITX_LDO_EN		GENMASK(1, 0)
+#define MIPITX_CLOCK_LANE	0x004
+#define MIPITX_DATA_LANE0	0x008
+#define MIPITX_LANE_LDO_EN	BIT(0)
+#define MIPITX_TOP		0x040
+#define MIPITX_HS_BIAS_EN	BIT(1)
+#define MIPITX_PAD_TIE_LOW	BIT(11)
+#define MIPITX_BANDGAP		0x044
+#define MIPITX_BANDGAP_EN	GENMASK(1, 0)
+#define MIPITX_PLL		0x050
+#define MIPITX_PLL_EN		BIT(0)
+#define MIPITX_PLL_POWER		0x068
+#define MIPITX_PLL_POWER_ON	BIT(0)
+#define MIPITX_PLL_ISOLATE	BIT(1)
+#define MIPITX_PLL_POWER_ACK	BIT(8)
+
+/* Writable configuration for the LK OVL -> RDMA -> COLOR -> BLS -> DSI path. */
+static const u16 mt6572_mmsys_offsets[] = {
+	0x020, 0x030, 0x04c, 0x050, 0x054, 0x058, 0x120, 0x12c,
+};
+static const u16 mt6572_ovl_offsets[] = {
+	0x004, OVL_ROI_SIZE, 0x024, 0x028, 0x090, 0x094, 0x098, 0x09c,
+	OVL_L3_ADDR, 0x0a4, 0x128, 0x12c, 0x130,
+};
+static const u16 mt6572_rdma_offsets[] = {
+	0x000, RDMA_SIZE_CON0, RDMA_SIZE_CON1, 0x01c, 0x024, 0x02c, 0x030,
+	0x034, 0x038, 0x040,
+};
+static const u16 mt6572_color_offsets[] = {
+	0x400, 0xf50, 0xf54, 0xf00, /* Configuration, size, start */
+};
+static const u16 mt6572_bls_offsets[] = {
+	0x018, 0x0a0, 0x0a8, 0x000, /* Source size, PWM, enable */
+};
+static const u16 mt6572_mutex_offsets[] = {
+	0x000, DISP_MUTEX0_MOD, DISP_MUTEX0_SOF,
+};
+static const u16 mt6572_dsi_offsets[] = {
+	DSI_CON_CTRL, 0x018, 0x01c, 0x020, 0x024, 0x028, DSI_VACT_NL,
+	0x050, 0x054, 0x058, 0x05c, 0x064, 0x090, 0x108,
+	0x110, 0x114, 0x118, 0x11c, 0x120, 0x130,
+};
+static const u16 mt6572_mipitx_offsets[] = {
+	MIPITX_BANDGAP, MIPITX_LDO, MIPITX_PLL_POWER, MIPITX_CLOCK_LANE,
+	MIPITX_DATA_LANE0, MIPITX_PLL, MIPITX_TOP,
+};
+
+struct mt6572_lk_dsi_context {
+	u32 mmsys[ARRAY_SIZE(mt6572_mmsys_offsets)];
+	u32 ovl[ARRAY_SIZE(mt6572_ovl_offsets)];
+	u32 rdma[ARRAY_SIZE(mt6572_rdma_offsets)];
+	u32 color[ARRAY_SIZE(mt6572_color_offsets)];
+	u32 bls[ARRAY_SIZE(mt6572_bls_offsets)];
+	u32 mutex[ARRAY_SIZE(mt6572_mutex_offsets)];
+	u32 dsi[ARRAY_SIZE(mt6572_dsi_offsets)];
+	u32 mipitx[ARRAY_SIZE(mt6572_mipitx_offsets)];
+	u32 cg0, cg1;
+	u32 mode, start, inten, clock;
+	u32 ovl_enable, ovl_sources, ovl_rdma, rdma_enable, mutex_enable;
+};
+
 struct mt6572_lk_dsi {
 	struct mipi_dsi_host host;
 	void __iomem *regs;
 	void __iomem *ovl;
 	void __iomem *mutex;
 	void __iomem *rdma;
+	void __iomem *color;
+	void __iomem *bls;
+	void __iomem *mipitx;
+	struct regmap *mmsys;
+	struct clk *smi;
+	struct drm_panel *panel;
+	struct mt6572_lk_dsi_context context;
 	resource_size_t scanout;
 	ktime_t suspend_boot_offset;
 	bool command_mode;
 	bool video_ready;
+	bool suspended;
 };
 
 static int mt6572_lk_dsi_stop_at_frame_end(void __iomem *regs, u32 mode)
@@ -296,6 +379,7 @@ restore:
 		dev_info(host->dev, "LK logo layer retired\n");
 
 	/* Keep LK's backlight level when resuming the firmware scanout. */
+	dsi->panel = panel;
 	dsi->video_ready = true;
 	dev_info(host->dev, "Panel initialized, LK video mode resumed\n");
 	return 0;
@@ -308,6 +392,244 @@ static int mt6572_lk_dsi_detach(struct mipi_dsi_host *host,
 
 	/* Leave the firmware video pipeline running when the client unbinds. */
 	dsi->video_ready = false;
+	dsi->panel = NULL;
+	return 0;
+}
+
+static void mt6572_lk_dsi_context_rw(void __iomem *base, const u16 *offsets,
+				     u32 *values, size_t count, bool restore)
+{
+	for (size_t i = 0; i < count; i++) {
+		if (restore)
+			writel(values[i], base + offsets[i]);
+		else
+			values[i] = readl(base + offsets[i]);
+	}
+}
+
+static void mt6572_lk_dsi_context_xfer(struct mt6572_lk_dsi *dsi, bool restore)
+{
+	struct mt6572_lk_dsi_context *ctx = &dsi->context;
+
+	mt6572_lk_dsi_context_rw(dsi->regs, mt6572_dsi_offsets, ctx->dsi,
+				 ARRAY_SIZE(mt6572_dsi_offsets), restore);
+	mt6572_lk_dsi_context_rw(dsi->ovl, mt6572_ovl_offsets, ctx->ovl,
+				 ARRAY_SIZE(mt6572_ovl_offsets), restore);
+	mt6572_lk_dsi_context_rw(dsi->rdma, mt6572_rdma_offsets, ctx->rdma,
+				 ARRAY_SIZE(mt6572_rdma_offsets), restore);
+	mt6572_lk_dsi_context_rw(dsi->color, mt6572_color_offsets, ctx->color,
+				 ARRAY_SIZE(mt6572_color_offsets), restore);
+	mt6572_lk_dsi_context_rw(dsi->bls, mt6572_bls_offsets, ctx->bls,
+				 ARRAY_SIZE(mt6572_bls_offsets), restore);
+	mt6572_lk_dsi_context_rw(dsi->mutex, mt6572_mutex_offsets, ctx->mutex,
+				 ARRAY_SIZE(mt6572_mutex_offsets), restore);
+}
+
+static void mt6572_lk_dsi_start_video(struct mt6572_lk_dsi *dsi)
+{
+	struct mt6572_lk_dsi_context *ctx = &dsi->context;
+	void __iomem *regs = dsi->regs;
+
+	writel(0, regs + DSI_START);
+	mt6572_lk_dsi_reset_host(regs);
+	writel(0, regs + DSI_INTSTA);
+	writel(ctx->clock, regs + DSI_PHY_LCCON);
+	writel(ctx->mode, regs + DSI_MODE_CTRL);
+	writel(ctx->inten, regs + DSI_INTEN);
+	writel(ctx->start, regs + DSI_START);
+}
+
+static void mt6572_lk_dsi_phy_suspend(struct mt6572_lk_dsi *dsi)
+{
+	void __iomem *phy = dsi->mipitx;
+	u32 *saved = dsi->context.mipitx;
+
+	if (!phy)
+		return;
+
+	mt6572_lk_dsi_context_rw(phy, mt6572_mipitx_offsets, saved,
+				 ARRAY_SIZE(mt6572_mipitx_offsets), false);
+	/* The panel is asleep and the host has stopped HS transmission. */
+	writel(saved[5] & ~MIPITX_PLL_EN, phy + MIPITX_PLL);
+	usleep_range(1000, 1500);
+	writel((saved[6] | MIPITX_PAD_TIE_LOW) & ~MIPITX_HS_BIAS_EN, phy + MIPITX_TOP);
+	writel(saved[3] & ~MIPITX_LANE_LDO_EN, phy + MIPITX_CLOCK_LANE);
+	writel(saved[4] & ~MIPITX_LANE_LDO_EN, phy + MIPITX_DATA_LANE0);
+	writel(saved[1] & ~MIPITX_LDO_EN, phy + MIPITX_LDO);
+	writel(MIPITX_PLL_ISOLATE, phy + MIPITX_PLL_POWER);
+	usleep_range(1000, 1500);
+	writel(saved[0] & ~MIPITX_BANDGAP_EN, phy + MIPITX_BANDGAP);
+}
+
+static int mt6572_lk_dsi_phy_resume(struct mt6572_lk_dsi *dsi)
+{
+	void __iomem *phy = dsi->mipitx;
+	const u32 *saved = dsi->context.mipitx;
+	u32 status;
+	int ret;
+
+	if (!phy)
+		return 0;
+
+	writel(saved[0], phy + MIPITX_BANDGAP);
+	writel(saved[6] | MIPITX_PAD_TIE_LOW, phy + MIPITX_TOP);
+	usleep_range(1000, 1500);
+	writel(saved[1], phy + MIPITX_LDO);
+	writel(MIPITX_PLL_POWER_ON | MIPITX_PLL_ISOLATE, phy + MIPITX_PLL_POWER);
+	ret = readl_poll_timeout(phy + MIPITX_PLL_POWER, status,
+				 status & MIPITX_PLL_POWER_ACK, 10, 1000);
+	if (ret)
+		return ret;
+
+	writel(saved[2] & ~MIPITX_PLL_POWER_ACK, phy + MIPITX_PLL_POWER);
+	writel(saved[3], phy + MIPITX_CLOCK_LANE);
+	writel(saved[4], phy + MIPITX_DATA_LANE0);
+	writel(saved[5], phy + MIPITX_PLL);
+	usleep_range(1000, 1500);
+	writel(saved[6], phy + MIPITX_TOP);
+	return 0;
+}
+
+static int mt6572_lk_dsi_suspend_late(struct device *dev)
+{
+	struct mt6572_lk_dsi *dsi = dev_get_drvdata(dev);
+	struct mt6572_lk_dsi_context *ctx = &dsi->context;
+	void __iomem *regs = dsi->regs;
+	u32 status;
+	int ret;
+
+	if (!dsi->mmsys)
+		return 0;
+	if (!dsi->video_ready || !dsi->panel->prepared)
+		return -EBUSY;
+
+	ctx->mode = readl(regs + DSI_MODE_CTRL);
+	ctx->start = readl(regs + DSI_START);
+	ctx->inten = readl(regs + DSI_INTEN);
+	ctx->clock = readl(regs + DSI_PHY_LCCON);
+	if (!(ctx->start & BIT(0)) || !(ctx->mode & DSI_MODE_MASK))
+		return -EBUSY;
+
+	for (size_t i = 0; i < ARRAY_SIZE(mt6572_mmsys_offsets); i++) {
+		ret = regmap_read(dsi->mmsys, mt6572_mmsys_offsets[i], &ctx->mmsys[i]);
+		if (ret)
+			return ret;
+	}
+	ret = regmap_read(dsi->mmsys, MMSYS_CG0, &ctx->cg0);
+	if (ret)
+		return ret;
+	ret = regmap_read(dsi->mmsys, MMSYS_CG1, &ctx->cg1);
+	if (ret)
+		return ret;
+
+	mt6572_lk_dsi_context_xfer(dsi, false);
+	ctx->ovl_enable = readl(dsi->ovl + OVL_ENABLE);
+	ctx->ovl_sources = readl(dsi->ovl + OVL_SRC_CON);
+	ctx->ovl_rdma = readl(dsi->ovl + OVL_RDMA3_CTRL);
+	ctx->rdma_enable = readl(dsi->rdma + RDMA_GLOBAL_CON);
+	ctx->mutex_enable = readl(dsi->mutex + DISP_MUTEX0_EN);
+
+	writel(0, regs + DSI_INTEN);
+	ret = mt6572_lk_dsi_stop_at_frame_end(regs, ctx->mode);
+	if (ret) {
+		writel(ctx->mode, regs + DSI_MODE_CTRL);
+		writel(ctx->inten, regs + DSI_INTEN);
+		return ret;
+	}
+	writel(0, regs + DSI_START);
+	ret = readl_poll_timeout(regs + DSI_INTSTA, status, !(status & DSI_BUSY),
+				 10, 100000);
+	if (ret)
+		goto restart;
+
+	writel(ctx->clock & ~DSI_LC_HS_TX_EN, regs + DSI_PHY_LCCON);
+	dsi->command_mode = true;
+	drm_panel_unprepare(dsi->panel);
+	dsi->command_mode = false;
+	if (dsi->panel->prepared) {
+		ret = -EIO;
+		goto restart;
+	}
+
+	writel(0, regs + DSI_START);
+	writel(0, dsi->mutex + DISP_MUTEX0_EN);
+	writel(0, dsi->ovl + OVL_SRC_CON);
+	writel(0, dsi->ovl + OVL_RDMA3_CTRL);
+	writel(0, dsi->ovl + OVL_ENABLE);
+	writel(ctx->rdma_enable & ~RDMA_ENGINE_EN, dsi->rdma + RDMA_GLOBAL_CON);
+	mt6572_lk_dsi_phy_suspend(dsi);
+	clk_disable(dsi->smi);
+	dsi->suspended = true;
+	return 0;
+
+restart:
+	mt6572_lk_dsi_start_video(dsi);
+	return ret;
+}
+
+static int mt6572_lk_dsi_resume_early(struct device *dev)
+{
+	struct mt6572_lk_dsi *dsi = dev_get_drvdata(dev);
+	struct mt6572_lk_dsi_context *ctx = &dsi->context;
+	u32 status;
+	int ret;
+
+	if (!dsi->suspended)
+		return 0;
+
+	ret = clk_enable(dsi->smi);
+	if (ret)
+		return ret;
+
+	ret = mt6572_lk_dsi_phy_resume(dsi);
+	if (ret) {
+		clk_disable(dsi->smi);
+		return ret;
+	}
+
+	/* Restore only firmware gates. The SMI and codec clocks use CCF. */
+	regmap_write(dsi->mmsys, MMSYS_CG0 + 4, ctx->cg0 & MMSYS_CG0_FIRMWARE);
+	regmap_write(dsi->mmsys, MMSYS_CG0 + 8, ~ctx->cg0 & MMSYS_CG0_FIRMWARE);
+	regmap_write(dsi->mmsys, MMSYS_CG1 + 4, ctx->cg1 & MMSYS_CG1_FIRMWARE);
+	regmap_write(dsi->mmsys, MMSYS_CG1 + 8, ~ctx->cg1 & MMSYS_CG1_FIRMWARE);
+	for (size_t i = 0; i < ARRAY_SIZE(mt6572_mmsys_offsets); i++)
+		regmap_write(dsi->mmsys, mt6572_mmsys_offsets[i], ctx->mmsys[i]);
+
+	writel(0, dsi->regs + DSI_START);
+	writel(0, dsi->regs + DSI_INTEN);
+	mt6572_lk_dsi_context_xfer(dsi, true);
+	mt6572_lk_dsi_reset_host(dsi->regs);
+	writel(ctx->mode & ~DSI_MODE_MASK, dsi->regs + DSI_MODE_CTRL);
+	writel(ctx->clock & ~DSI_LC_HS_TX_EN, dsi->regs + DSI_PHY_LCCON);
+	dsi->command_mode = true;
+	drm_panel_prepare(dsi->panel);
+	dsi->command_mode = false;
+
+	writel(ctx->ovl_rdma, dsi->ovl + OVL_RDMA3_CTRL);
+	writel(ctx->ovl_sources, dsi->ovl + OVL_SRC_CON);
+	writel(ctx->ovl_enable, dsi->ovl + OVL_ENABLE);
+	writel(ctx->rdma_enable, dsi->rdma + RDMA_GLOBAL_CON);
+	writel(ctx->mutex_enable, dsi->mutex + DISP_MUTEX0_EN);
+
+	/* LK starts DSI with the path locked, then releases it to latch SOF. */
+	writel(0, dsi->rdma + RDMA_INT_STATUS);
+	writel(DISP_MUTEX_REQUEST, dsi->mutex + DISP_MUTEX0_LOCK);
+	ret = readl_poll_timeout(dsi->mutex + DISP_MUTEX0_LOCK, status,
+				 status & DISP_MUTEX_ACQUIRED, 10, 100000);
+	mt6572_lk_dsi_start_video(dsi);
+	writel(0, dsi->mutex + DISP_MUTEX0_LOCK);
+	dsi->suspended = false;
+	if (!dsi->panel->prepared)
+		return -EIO;
+	if (ret)
+		return dev_err_probe(dev, ret, "Could not lock the display path on resume\n");
+
+	ret = readl_poll_timeout(dsi->rdma + RDMA_INT_STATUS, status,
+				 status & RDMA_FRAME_START, 10, 100000);
+	if (ret)
+		return dev_err_probe(dev, ret, "No scanout frame after display resume\n");
+
+	dev_info_once(dev, "Restored LK display pipeline after power loss\n");
 	return 0;
 }
 
@@ -327,7 +649,8 @@ static void mt6572_lk_dsi_complete(struct device *dev)
 	int ret;
 
 	/* The RTC may account for sleep in its regular resume callback. */
-	if (!dsi->video_ready || pm_suspend_target_state != PM_SUSPEND_MEM ||
+	if (dsi->mmsys || !dsi->video_ready ||
+	    pm_suspend_target_state != PM_SUSPEND_MEM ||
 	    ktime_mono_to_any(0, TK_OFFS_BOOT) == dsi->suspend_boot_offset)
 		return;
 
@@ -366,6 +689,8 @@ static void mt6572_lk_dsi_complete(struct device *dev)
 static const struct dev_pm_ops mt6572_lk_dsi_pm_ops = {
 	.prepare = mt6572_lk_dsi_prepare,
 	.complete = mt6572_lk_dsi_complete,
+	LATE_SYSTEM_SLEEP_PM_OPS(mt6572_lk_dsi_suspend_late,
+				 mt6572_lk_dsi_resume_early)
 };
 
 static const struct mipi_dsi_host_ops mt6572_lk_dsi_ops = {
@@ -408,6 +733,28 @@ static int mt6572_lk_dsi_probe(struct platform_device *pdev)
 		if (ret)
 			return dev_err_probe(dev, ret, "Missing LK scanout region\n");
 		dsi->scanout = scanout.start;
+	}
+
+	if (of_property_present(dev->of_node, "mediatek,mmsys")) {
+		if (!dsi->rdma)
+			return -EINVAL;
+		dsi->color = devm_platform_ioremap_resource_byname(pdev, "color");
+		if (IS_ERR(dsi->color))
+			return PTR_ERR(dsi->color);
+		dsi->bls = devm_platform_ioremap_resource_byname(pdev, "bls");
+		if (IS_ERR(dsi->bls))
+			return PTR_ERR(dsi->bls);
+		dsi->mmsys = syscon_regmap_lookup_by_phandle(dev->of_node, "mediatek,mmsys");
+		if (IS_ERR(dsi->mmsys))
+			return PTR_ERR(dsi->mmsys);
+		dsi->smi = devm_clk_get_enabled(dev, "smi");
+		if (IS_ERR(dsi->smi))
+			return dev_err_probe(dev, PTR_ERR(dsi->smi), "Cannot enable SMI clock\n");
+	}
+	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "mipitx")) {
+		dsi->mipitx = devm_platform_ioremap_resource_byname(pdev, "mipitx");
+		if (IS_ERR(dsi->mipitx))
+			return PTR_ERR(dsi->mipitx);
 	}
 
 	platform_set_drvdata(pdev, dsi);

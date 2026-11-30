@@ -9,6 +9,7 @@
 
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
+#include <linux/mfd/mt6323/charger.h>
 #include <linux/mfd/mt6350/usb.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -58,7 +59,7 @@ struct mtk_glue {
 	enum usb_role role;
 	struct usb_role_switch *role_sw;
 	struct device *vbus_detector;
-	bool mt6580;
+	bool mt6580, mt6572;
 	struct wakeup_source *enumeration_ws;
 	bool clocks_gated, phy_suspended, pm_masked;
 	u32 pm_l1_mask, pm_sleeps, pm_resumes, pm_skips;
@@ -168,7 +169,7 @@ static bool mtk_musb_vbus_absent(struct mtk_glue *glue)
 	 * physical detection, never sleeping regmap I/O or stale USB speed.
 	 * Missing detection or read errors retain the enumeration guard.
 	 */
-	return glue->vbus_detector &&
+	return glue->mt6580 && glue->vbus_detector &&
 		mt6350_usb_vbus_absent(glue->vbus_detector);
 }
 
@@ -570,12 +571,22 @@ static int mtk_musb_get_vbus_detector(struct mtk_glue *glue)
 	struct device *dev = glue->dev;
 	struct platform_device *pdev;
 	struct device_node *node;
+	const char *property, *compatible;
 	int ret;
 
-	if (!glue->mt6580 || !of_property_present(dev->of_node, "extcon"))
+	if (glue->mt6572) {
+		property = "mediatek,vbus-wakeup";
+		compatible = "jiabo,z1-mt6323-charger";
+	} else if (glue->mt6580) {
+		property = "extcon";
+		compatible = "mediatek,mt6350-usb";
+	} else {
 		return 0;
-	node = of_parse_phandle(dev->of_node, "extcon", 0);
-	if (!of_device_is_compatible(node, "mediatek,mt6350-usb") ||
+	}
+	if (!of_property_present(dev->of_node, property))
+		return 0;
+	node = of_parse_phandle(dev->of_node, property, 0);
+	if (!of_device_is_compatible(node, compatible) ||
 	    !of_device_is_available(node)) {
 		of_node_put(node);
 		return -EINVAL;
@@ -625,6 +636,7 @@ static int mtk_musb_probe(struct platform_device *pdev)
 		return ret;
 
 	glue->mt6580 = of_device_is_compatible(np, "mediatek,mt6580-musb");
+	glue->mt6572 = of_device_is_compatible(np, "mediatek,mt6572-musb");
 	ret = mtk_musb_get_vbus_detector(glue);
 	if (ret)
 		return dev_err_probe(dev, ret, "VBUS wake detector unavailable\n");
@@ -750,9 +762,13 @@ static int mtk_musb_suspend_late(struct device *dev)
 	unsigned long flags;
 	int ret;
 
-	if (!glue->mt6580 || !musb || musb->port_mode != MUSB_PERIPHERAL)
+	if ((!glue->mt6580 && !glue->mt6572) || !musb ||
+	    musb->port_mode != MUSB_PERIPHERAL)
 		return 0;
 	glue->pm_error = 0;
+	if (glue->mt6572)
+		glue->pm_vbus_ready = glue->vbus_detector &&
+			mt6323_charger_usb_sleep_ready(glue->vbus_detector);
 	spin_lock_irqsave(&musb->lock, flags);
 	/* A bound gadget may lose its PHY only with verified absent VBUS and
 	 * an armed, independent PMIC insertion IRQ. Errors, an online cable
@@ -761,12 +777,13 @@ static int mtk_musb_suspend_late(struct device *dev)
 	 */
 	glue->pm_bound = !!musb->gadget_driver;
 	glue->pm_speed = musb->g.speed;
-	glue->pm_vbus_ready = glue->vbus_detector &&
-		mt6350_usb_suspend_ready(glue->vbus_detector);
+	if (glue->mt6580)
+		glue->pm_vbus_ready = glue->vbus_detector &&
+			mt6350_usb_suspend_ready(glue->vbus_detector);
 	/* MUSB stop clears gadget_driver but can retain the old negotiated
 	 * speed. That stale speed does not represent a link after unbind.
 	 */
-	if (glue->pm_bound && !glue->pm_vbus_ready) {
+	if ((glue->mt6572 || glue->pm_bound) && !glue->pm_vbus_ready) {
 		glue->pm_skips++;
 		spin_unlock_irqrestore(&musb->lock, flags);
 		return 0;
@@ -788,6 +805,18 @@ static int mtk_musb_suspend_late(struct device *dev)
 		}
 		glue->phy_suspended = true;
 	}
+	/* The MT6572 T-PHY holds its reference clock between init and exit. */
+	if (glue->mt6572) {
+		ret = phy_exit(glue->phy);
+		if (ret) {
+			if (!phy_power_on(glue->phy)) {
+				glue->phy_suspended = false;
+				mtk_musb_enable(musb);
+			}
+			glue->pm_error = ret;
+			return ret;
+		}
+	}
 	WRITE_ONCE(glue->clocks_gated, true);
 	clk_bulk_disable_unprepare(MTK_MUSB_CLKS_NUM, glue->clks);
 	glue->pm_sleeps++;
@@ -808,12 +837,22 @@ static int mtk_musb_resume_early(struct device *dev)
 		WRITE_ONCE(glue->clocks_gated, false);
 	}
 	/* Restore clocks/PHY before the child's normal MMIO context restore. */
+	if (glue->mt6572) {
+		ret = phy_init(glue->phy);
+		if (ret)
+			goto error;
+	}
 	ret = phy_power_on(glue->phy);
 	if (ret)
-		goto error;
+		goto exit_phy;
+	if (glue->mt6572)
+		phy_set_mode(glue->phy, glue->phy_mode);
 	glue->phy_suspended = false;
 	glue->pm_resumes++;
 	return 0;
+exit_phy:
+	if (glue->mt6572)
+		phy_exit(glue->phy);
 error:
 	glue->pm_error = ret;
 	dev_err(dev, "USB clocks/PHY resume failed: %d\n", ret);
@@ -828,9 +867,16 @@ static ssize_t pm_state_show(struct device *dev, struct device_attribute *attr, 
 {
 	struct mtk_glue *glue = dev_get_drvdata(dev);
 
-	if (!glue->mt6580)
+	if (!glue->mt6580 && !glue->mt6572)
 		return -ENODEV;
 	/* Cached: reading this attribute never wakes or touches the USB core. */
+	if (glue->mt6572)
+		return sysfs_emit(buf,
+			"gated=%u phy_off=%u sleeps=%u resumes=%u skips=%u error=%d vbus_ready=%u\n",
+			glue->clocks_gated, glue->phy_suspended, glue->pm_sleeps,
+			glue->pm_resumes, glue->pm_skips, glue->pm_error,
+			glue->pm_vbus_ready);
+
 	return sysfs_emit(buf,
 		"gated=%u masked=%u sleeps=%u resumes=%u skips=%u error=%d "
 		"l1_mask=%08x phy_off=%u bound=%u speed=%u vbus_ready=%u "

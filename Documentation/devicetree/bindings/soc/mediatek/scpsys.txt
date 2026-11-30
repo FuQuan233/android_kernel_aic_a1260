@@ -15,13 +15,13 @@ power/power-domain.yaml. It provides the power domains defined in
 - include/dt-bindings/power/mt2701-power.h
 - include/dt-bindings/power/mt2712-power.h
 - include/dt-bindings/power/mt7622-power.h
-- include/dt-bindings/power/mt6572-power.h (MFG, CONN, MD1 on Z1)
+- include/dt-bindings/power/mt6572-power.h (MFG and CONN, plus MD1 and DISP on Z1)
 - include/dt-bindings/power/mt6580-power.h (MFG, DISP, ISP, MD1)
 
 Required properties:
 - compatible: Should be one of:
 	- "mediatek,mt6572-scpsys"
-	- "jiabo,z1-scpsys", "mediatek,mt6572-scpsys": includes the unused MD1 domain
+	- "jiabo,z1-scpsys", "mediatek,mt6572-scpsys": includes MD1 and DISP
 	- "mediatek,mt6580-scpsys"
 	- "mediatek,mt2701-scpsys"
 	- "mediatek,mt2712-scpsys"
