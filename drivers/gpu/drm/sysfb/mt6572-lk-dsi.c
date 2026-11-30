@@ -11,6 +11,9 @@
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
+#include <linux/suspend.h>
+#include <linux/timekeeping.h>
 
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_panel.h>
@@ -74,8 +77,29 @@ struct mt6572_lk_dsi {
 	void __iomem *mutex;
 	void __iomem *rdma;
 	resource_size_t scanout;
+	ktime_t suspend_boot_offset;
 	bool command_mode;
+	bool video_ready;
 };
+
+static int mt6572_lk_dsi_stop_at_frame_end(void __iomem *regs, u32 mode)
+{
+	u32 status;
+
+	writel(readl(regs + DSI_INTSTA) & ~DSI_VM_DONE, regs + DSI_INTSTA);
+	writel(mode & ~DSI_MODE_MASK, regs + DSI_MODE_CTRL);
+	return readl_poll_timeout(regs + DSI_INTSTA, status, status & DSI_VM_DONE,
+				  10, 100000);
+}
+
+static void mt6572_lk_dsi_reset_host(void __iomem *regs)
+{
+	u32 control = readl(regs + DSI_CON_CTRL);
+
+	writel(control | DSI_RESET, regs + DSI_CON_CTRL);
+	readl(regs + DSI_CON_CTRL);
+	writel(control & ~DSI_RESET, regs + DSI_CON_CTRL);
+}
 
 static int mt6572_lk_dsi_handoff_scanout(struct mt6572_lk_dsi *dsi)
 {
@@ -229,10 +253,7 @@ static int mt6572_lk_dsi_attach(struct mipi_dsi_host *host,
 		queue[i] = readl(regs + DSI_CMDQ + i * 4);
 
 	writel(0, regs + DSI_INTEN);
-	writel(readl(regs + DSI_INTSTA) & ~DSI_VM_DONE, regs + DSI_INTSTA);
-	writel(mode & ~DSI_MODE_MASK, regs + DSI_MODE_CTRL);
-	ret = readl_poll_timeout(regs + DSI_INTSTA, status, status & DSI_VM_DONE,
-				 10, 100000);
+	ret = mt6572_lk_dsi_stop_at_frame_end(regs, mode);
 	if (ret) {
 		writel(mode, regs + DSI_MODE_CTRL);
 		writel(inten, regs + DSI_INTEN);
@@ -253,12 +274,9 @@ static int mt6572_lk_dsi_attach(struct mipi_dsi_host *host,
 
 restore:
 	writel(0, regs + DSI_START);
-	if (readl(regs + DSI_INTSTA) & DSI_BUSY) {
-		u32 control = readl(regs + DSI_CON_CTRL);
-
-		writel(control | DSI_RESET, regs + DSI_CON_CTRL);
-		writel(control & ~DSI_RESET, regs + DSI_CON_CTRL);
-	}
+	/* Clear stale pixel alignment before restarting the video stream. */
+	if (!ret || (readl(regs + DSI_INTSTA) & DSI_BUSY))
+		mt6572_lk_dsi_reset_host(regs);
 	for (size_t i = 0; i < ARRAY_SIZE(queue); i++)
 		writel(queue[i], regs + DSI_CMDQ + i * 4);
 	writel(size, regs + DSI_CMDQ_SIZE);
@@ -278,6 +296,7 @@ restore:
 		dev_info(host->dev, "LK logo layer retired\n");
 
 	/* Keep LK's backlight level when resuming the firmware scanout. */
+	dsi->video_ready = true;
 	dev_info(host->dev, "Panel initialized, LK video mode resumed\n");
 	return 0;
 }
@@ -285,9 +304,69 @@ restore:
 static int mt6572_lk_dsi_detach(struct mipi_dsi_host *host,
 			       struct mipi_dsi_device *device)
 {
+	struct mt6572_lk_dsi *dsi = container_of(host, struct mt6572_lk_dsi, host);
+
 	/* Leave the firmware video pipeline running when the client unbinds. */
+	dsi->video_ready = false;
 	return 0;
 }
+
+static int mt6572_lk_dsi_prepare(struct device *dev)
+{
+	struct mt6572_lk_dsi *dsi = dev_get_drvdata(dev);
+
+	dsi->suspend_boot_offset = ktime_mono_to_any(0, TK_OFFS_BOOT);
+	return 0;
+}
+
+static void mt6572_lk_dsi_complete(struct device *dev)
+{
+	struct mt6572_lk_dsi *dsi = dev_get_drvdata(dev);
+	void __iomem *regs = dsi->regs;
+	u32 mode, start, inten, status;
+	int ret;
+
+	/* The RTC may account for sleep in its regular resume callback. */
+	if (!dsi->video_ready || pm_suspend_target_state != PM_SUSPEND_MEM ||
+	    ktime_mono_to_any(0, TK_OFFS_BOOT) == dsi->suspend_boot_offset)
+		return;
+
+	mode = readl(regs + DSI_MODE_CTRL);
+	start = readl(regs + DSI_START);
+	if (!(mode & DSI_MODE_MASK) || !(start & BIT(0)))
+		return;
+
+	/* The retained LK pipeline still runs. Stop it at the end of a frame. */
+	inten = readl(regs + DSI_INTEN);
+	writel(0, regs + DSI_INTEN);
+	ret = mt6572_lk_dsi_stop_at_frame_end(regs, mode);
+	if (ret) {
+		writel(mode, regs + DSI_MODE_CTRL);
+		writel(inten, regs + DSI_INTEN);
+		dev_warn_ratelimited(dev, "DSI frame did not end on resume\n");
+		return;
+	}
+
+	writel(0, regs + DSI_START);
+	ret = readl_poll_timeout(regs + DSI_INTSTA, status, !(status & DSI_BUSY),
+				 10, 100000);
+	if (!ret)
+		mt6572_lk_dsi_reset_host(regs);
+	writel(readl(regs + DSI_INTSTA) & ~DSI_VM_DONE, regs + DSI_INTSTA);
+	writel(mode, regs + DSI_MODE_CTRL);
+	writel(inten, regs + DSI_INTEN);
+	writel(start, regs + DSI_START);
+
+	if (ret)
+		dev_warn_ratelimited(dev, "DSI host did not become idle on resume\n");
+	else
+		dev_info_once(dev, "DSI host reset after deep suspend\n");
+}
+
+static const struct dev_pm_ops mt6572_lk_dsi_pm_ops = {
+	.prepare = mt6572_lk_dsi_prepare,
+	.complete = mt6572_lk_dsi_complete,
+};
 
 static const struct mipi_dsi_host_ops mt6572_lk_dsi_ops = {
 	.attach = mt6572_lk_dsi_attach,
@@ -357,6 +436,7 @@ static struct platform_driver mt6572_lk_dsi_driver = {
 	.driver = {
 		.name = "mt6572-lk-dsi",
 		.of_match_table = mt6572_lk_dsi_of_match,
+		.pm = pm_sleep_ptr(&mt6572_lk_dsi_pm_ops),
 	},
 };
 module_platform_driver(mt6572_lk_dsi_driver);
