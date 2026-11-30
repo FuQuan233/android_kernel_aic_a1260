@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Privileged MT6580 DMA buffers and serialized native hybrid codec jobs. */
+/* Privileged DMA buffers and serialized native hybrid codec jobs. */
 #include <linux/atomic.h>
 #include <linux/bitops.h>
 #include <linux/capability.h>
@@ -33,6 +33,7 @@
 #include <uapi/linux/mt6580-vcodec.h>
 #include <asm/dma-iommu.h>
 #include <asm/dma-mapping.h>
+#include <dt-bindings/memory/mediatek,mt6572-memory-port.h>
 #include <dt-bindings/memory/mtk-memory-port.h>
 
 #define VC_ALLOC_LIMIT SZ_32M
@@ -49,6 +50,9 @@
 #define VC_ENC_IRQ_ACK 0x678
 #define VC_ENC_IRQ_STATUS 0x67c
 #define VC_REQUIRED_LARB1_PORTS (BIT(3) | BIT(7) | BIT(8) | BIT(9) | BIT(10))
+#define VC_MT6572_PORTS (BIT(M4U_PORT_VENC_BSDMA_VDEC_POST0) | \
+			BIT(M4U_PORT_VENC_MVQP) | BIT(M4U_PORT_VENC_MC) | \
+			BIT(M4U_PORT_VENC_CDMA_VDEC_CDMA) | BIT(M4U_PORT_VENC_REC_VDEC_WDMA))
 
 enum vc_engine {
 	VC_DECODER,
@@ -92,10 +96,12 @@ struct vc_device {
 	void __iomem *aux_regs;
 	phys_addr_t reg_start;
 	phys_addr_t aux_reg_start;
+	u32 reg_size;
+	bool mt6572;
 	struct clk *clock;
 	struct wakeup_source *wake;
 	int irq[VC_ENGINE_COUNT];
-	u32 larb1_ports;
+	u32 ports;
 	atomic64_t jobs;
 	atomic64_t irqs;
 	atomic64_t timeouts;
@@ -417,7 +423,7 @@ static void vc_job_irq_ack(struct vc_device *vc, const struct vc_job *job,
 			   u32 status)
 {
 	if (vc_job_engine(job) == VC_ENCODER) {
-		/* MT6580 MP4-VENC acknowledges even status 2 by writing 1. */
+		/* The MPEG-4 encoder acknowledges even status 2 by writing 1. */
 		writel(1, vc->aux_regs + VC_ENC_IRQ_ACK);
 		readl(vc->aux_regs + VC_ENC_IRQ_STATUS);
 	} else {
@@ -432,12 +438,12 @@ static bool vc_buffer_range(struct vc_buffer *buf, u32 offset, size_t size)
 		offset <= buf->size && size <= buf->size - offset;
 }
 
-static bool vc_register_offset_valid(u32 offset)
+static bool vc_register_offset_valid(const struct vc_device *vc, u32 offset)
 {
 	if (offset & 3)
 		return false;
-	if (offset < VC_REG_SIZE)
-		return offset <= VC_REG_SIZE - sizeof(u32);
+	if (offset < vc->reg_size)
+		return offset <= vc->reg_size - sizeof(u32);
 	return offset >= VC_AUX_BASE &&
 		offset <= VC_AUX_BASE + VC_AUX_SIZE - sizeof(u32);
 }
@@ -464,7 +470,7 @@ static int vc_oal_bind(struct vc_file *ctx, void __user *user)
 		return -EINVAL;
 	for (i = 0; i < MT6580_VCODEC_OAL_MAX_REGS; i++) {
 		if ((i < request.count &&
-		     !vc_register_offset_valid(request.register_offsets[i])) ||
+		     !vc_register_offset_valid(ctx->vc, request.register_offsets[i])) ||
 		    (i >= request.count && request.register_offsets[i]))
 			return -EINVAL;
 	}
@@ -549,9 +555,9 @@ static void vc_finish_job(struct vc_device *vc, struct vc_job *job,
 		if (!result)
 			result = ret;
 	}
-	if (result && !wait_event_timeout(vc->power_changed,
+	if (result && (vc->mt6572 || !wait_event_timeout(vc->power_changed,
 		atomic64_read(&vc->off_generations) != off_generation,
-		msecs_to_jiffies(200))) {
+		msecs_to_jiffies(200)))) {
 		/* Neither engine has an established break/reset sequence here.
 		 * Keep every possible DMA object mapped if stopping is unproven.
 		 */
@@ -729,7 +735,7 @@ static int vc_acquire_job(struct vc_file *ctx,
 	status = vc_job_irq_status(vc, job);
 	if (status)
 		vc_job_irq_ack(vc, job, status);
-	if (vc_job_engine(job) == VC_ENCODER) {
+	if (vc_job_engine(job) == VC_ENCODER && !vc->mt6572) {
 		/* The MT6580 BSP enables this only after the shared power chain. */
 		writel(1, vc->aux_regs + VC_ENC_IRQ_ENABLE);
 		readl(vc->aux_regs + VC_ENC_IRQ_ENABLE);
@@ -862,11 +868,12 @@ static void vc_close_jobs(struct vc_file *ctx)
 }
 
 /* Firmware IDs are binding evidence, not the old global /dev/m4u port enum. */
-static int vc_m4u_ports(struct device *dev, u32 *ports)
+static int vc_m4u_ports(struct device *dev, bool mt6572, u32 *ports)
 {
 	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
 	struct dma_iommu_mapping *mapping = to_dma_iommu_mapping(dev);
 	u32 mask = 0;
+	u32 required = mt6572 ? VC_MT6572_PORTS : VC_REQUIRED_LARB1_PORTS;
 	unsigned int i;
 
 	if (!mapping || !mapping->domain ||
@@ -875,14 +882,18 @@ static int vc_m4u_ports(struct device *dev, u32 *ports)
 		return -ENODEV;
 	for (i = 0; i < fwspec->num_ids; i++) {
 		u32 id = fwspec->ids[i];
-		u32 port = MTK_M4U_TO_PORT(id);
+		u32 port = mt6572 ? id : MTK_M4U_TO_PORT(id);
 
-		if (MTK_M4U_TO_LARB(id) != 1 || port > 10 ||
-		    id != MTK_M4U_ID(1, port))
+		if (mt6572) {
+			if (port > M4U_PORT_VENC_REC_VDEC_WDMA ||
+			    !(required & BIT(port)))
+				return -EINVAL;
+		} else if (port > 10 || id != MTK_M4U_ID(1, port)) {
 			return -EINVAL;
+		}
 		mask |= BIT(port);
 	}
-	if ((mask & VC_REQUIRED_LARB1_PORTS) != VC_REQUIRED_LARB1_PORTS)
+	if ((mask & required) != required)
 		return -ENODEV;
 	*ports = mask;
 	return 0;
@@ -896,18 +907,23 @@ static long vc_get_caps(struct vc_file *ctx, void __user *user)
 			       BIT(MT6580_VCODEC_H264_DRIVER),
 		.flags = MT6580_VCODEC_CAP_M4U,
 	};
+	u32 ports;
 	int ret;
 
 	mutex_lock(&vc->job_lock);
 	if (READ_ONCE(vc->removing))
 		ret = -ENODEV;
 	else
-		ret = vc_m4u_ports(vc->dev, &caps.larb1_ports);
-	if (!ret && caps.larb1_ports != vc->larb1_ports)
+		ret = vc_m4u_ports(vc->dev, vc->mt6572, &ports);
+	if (!ret && ports != vc->ports)
 		ret = -ENODEV; /* This driver does not support rebinding live ports. */
 	mutex_unlock(&vc->job_lock);
 	if (ret)
 		return ret;
+	if (vc->mt6572)
+		caps.flags |= MT6580_VCODEC_CAP_MT6572;
+	else
+		caps.larb1_ports = ports;
 	return copy_to_user(user, &caps, sizeof(caps)) ? -EFAULT : 0;
 }
 
@@ -1058,9 +1074,9 @@ static int vc_mmio_mmap(struct vc_file *ctx, struct vm_area_struct *vma)
 		return -EPERM;
 	if (!(vma->vm_flags & VM_SHARED) || (vma->vm_flags & VM_EXEC))
 		return -EINVAL;
-	if (offset < VC_REG_SIZE) {
+	if (offset < ctx->vc->reg_size) {
 		start = ctx->vc->reg_start;
-		region_size = VC_REG_SIZE;
+		region_size = ctx->vc->reg_size;
 	} else if (offset >= VC_AUX_BASE &&
 		   offset < VC_AUX_BASE + VC_AUX_SIZE) {
 		start = ctx->vc->aux_reg_start;
@@ -1243,7 +1259,8 @@ static int vc_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct resource *resource;
 	struct vc_device *vc;
-	u32 larb1_ports;
+	bool mt6572 = of_device_is_compatible(dev->of_node, "mediatek,mt6572-vcodec");
+	u32 ports;
 	int ret;
 
 	static_assert(sizeof(struct mt6580_vcodec_buffer) == 32);
@@ -1251,10 +1268,9 @@ static int vc_probe(struct platform_device *pdev)
 	static_assert(sizeof(struct mt6580_vcodec_job) == 24);
 	static_assert(sizeof(struct mt6580_vcodec_caps) == 16);
 	static_assert(sizeof(struct vc_oal_header) == 16);
-	ret = vc_m4u_ports(dev, &larb1_ports);
+	ret = vc_m4u_ports(dev, mt6572, &ports);
 	if (ret)
-		return dev_err_probe(dev, ret,
-				     "M4U DMA domain and LARB1 codec ports required\n");
+		return dev_err_probe(dev, ret, "M4U DMA domain and codec ports required\n");
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return dev_err_probe(dev, ret, "32-bit DMA mask required\n");
@@ -1264,21 +1280,23 @@ static int vc_probe(struct platform_device *pdev)
 	if (!vc)
 		return -ENOMEM;
 	vc->dev = dev;
-	vc->larb1_ports = larb1_ports;
+	vc->mt6572 = mt6572;
+	vc->ports = ports;
+	vc->reg_size = mt6572 ? SZ_4K : VC_REG_SIZE;
 	mutex_init(&vc->lock);
 	mutex_init(&vc->job_lock);
 	init_waitqueue_head(&vc->job_idle);
 	init_waitqueue_head(&vc->power_changed);
 	resource = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	if (!resource || resource->start != 0x1500b000 ||
-	    resource_size(resource) != VC_REG_SIZE)
+	if (!resource || resource->start != (mt6572 ? 0x14017000 : 0x1500b000) ||
+	    resource_size(resource) != vc->reg_size)
 		return dev_err_probe(dev, -EINVAL, "Invalid VDEC resource\n");
 	vc->reg_start = resource->start;
 	vc->regs = devm_ioremap_resource(dev, resource);
 	if (IS_ERR(vc->regs))
 		return PTR_ERR(vc->regs);
 	resource = platform_get_resource(pdev, IORESOURCE_MEM, 1);
-	if (!resource || resource->start != 0x15009000 ||
+	if (!resource || resource->start != (mt6572 ? 0x14016000 : 0x15009000) ||
 	    resource_size(resource) != VC_AUX_SIZE)
 		return dev_err_probe(dev, -EINVAL, "Invalid MP4-VENC auxiliary resource\n");
 	vc->aux_reg_start = resource->start;
@@ -1301,23 +1319,26 @@ static int vc_probe(struct platform_device *pdev)
 		if (ret)
 			return dev_err_probe(dev, ret, "Cannot request codec IRQ %d\n", i);
 	}
-	vc->wake = wakeup_source_register(dev, "mt6580-vcodec-job");
+	vc->wake = wakeup_source_register(dev, mt6572 ? "mt6572-vcodec-job" :
+					 "mt6580-vcodec-job");
 	if (!vc->wake)
 		return -ENOMEM;
 	ret = devm_add_action_or_reset(dev, vc_wakeup_unregister, vc->wake);
 	if (ret)
 		return ret;
-	vc->power_notifier.notifier_call = vc_power_notify;
-	ret = dev_pm_genpd_add_notifier(dev, &vc->power_notifier);
-	if (ret)
-		return dev_err_probe(dev, ret, "Cannot observe ISP power-off\n");
-	ret = devm_add_action_or_reset(dev, vc_power_notifier_remove, vc);
-	if (ret)
-		return ret;
+	if (!mt6572) {
+		vc->power_notifier.notifier_call = vc_power_notify;
+		ret = dev_pm_genpd_add_notifier(dev, &vc->power_notifier);
+		if (ret)
+			return dev_err_probe(dev, ret, "Cannot observe ISP power-off\n");
+		ret = devm_add_action_or_reset(dev, vc_power_notifier_remove, vc);
+		if (ret)
+			return ret;
+	}
 	kref_init(&vc->ref);
 	init_completion(&vc->drained);
 	vc->misc.minor = MISC_DYNAMIC_MINOR;
-	vc->misc.name = "mt6580-vcodec";
+	vc->misc.name = mt6572 ? "mt6572-vcodec" : "mt6580-vcodec";
 	vc->misc.fops = &vc_fops;
 	vc->misc.parent = dev;
 	vc->misc.mode = 0600;
@@ -1373,7 +1394,12 @@ static void vc_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id vc_match[] = {
+#ifdef CONFIG_MT6572_VCODEC
+	{ .compatible = "mediatek,mt6572-vcodec" },
+#endif
+#ifdef CONFIG_MT6580_VCODEC
 	{ .compatible = "mediatek,mt6580-vcodec" },
+#endif
 	{ }
 };
 MODULE_DEVICE_TABLE(of, vc_match);
@@ -1390,6 +1416,6 @@ static struct platform_driver vc_driver = {
 };
 module_platform_driver(vc_driver);
 
-MODULE_DESCRIPTION("MediaTek MT6580 codec DMA buffer bridge");
+MODULE_DESCRIPTION("MediaTek MT6572 and MT6580 hybrid codec DMA bridge");
 MODULE_LICENSE("GPL");
 MODULE_IMPORT_NS("DMA_BUF");

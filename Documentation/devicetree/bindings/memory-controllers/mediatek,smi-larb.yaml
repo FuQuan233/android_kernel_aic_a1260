@@ -19,6 +19,7 @@ properties:
       - enum:
           - mediatek,mt2701-smi-larb
           - mediatek,mt2712-smi-larb
+          - mediatek,mt6572-smi-larb
           - mediatek,mt6580-smi-larb
           - mediatek,mt6779-smi-larb
           - mediatek,mt6795-smi-larb
@@ -76,9 +77,23 @@ required:
   - reg
   - clocks
   - clock-names
-  - power-domains
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          const: mediatek,mt6572-smi-larb
+    then:
+      required:
+        - mediatek,smi
+        - mediatek,larb-id
+      properties:
+        mediatek,larb-id:
+          const: 0
+    else:
+      required:
+        - power-domains
+
   - if:
       properties:
         compatible:

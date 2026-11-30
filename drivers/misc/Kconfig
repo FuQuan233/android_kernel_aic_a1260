@@ -673,12 +673,26 @@ config PKVM_IOMMU_TEMPLATE
 config MT6580_VCODEC
 	bool "MediaTek MT6580 codec DMA buffers and hybrid jobs"
 	depends on ARM_DMA_USE_IOMMU && OF && MTK_IOMMU=y && DMA_SHARED_BUFFER
+	select MTK_HYBRID_VCODEC
 	help
 	  Provide privileged, per-file DMA-BUF imports and coherent allocations
 	  for MT6580 codec bring-up, plus owned hybrid H.264 locks, OAL memory,
 	  validated MMIO and real IRQ completion. Requires a real M4U DMA
 	  domain. This is a privileged debug interface, not an MT8173 V4L2
 	  decoder or a replacement for the Android media framework.
+
+config MT6572_VCODEC
+	bool "MediaTek MT6572 hybrid video codec hardware access"
+	depends on ARM_DMA_USE_IOMMU && OF && MTK_IOMMU_V1=y && DMA_SHARED_BUFFER
+	select MTK_HYBRID_VCODEC
+	help
+	  Provide privileged DMA buffers, register mappings and interrupt
+	  handling for the MT6572 hybrid video codec. Both engines share a
+	  multimedia clock and the first-generation M4U. The interface is
+	  intended for an isolated userspace codec backend.
+
+config MTK_HYBRID_VCODEC
+	bool
 
 config AIC_A1260_IR
 	tristate "AIC A1260 external IR controller"

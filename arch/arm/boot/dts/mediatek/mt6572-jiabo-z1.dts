@@ -332,6 +332,26 @@
 	};
 };
 
+&larb0 {
+	status = "okay";
+};
+
+&m4u {
+	status = "okay";
+};
+
+&mmclk {
+	status = "okay";
+};
+
+&smi_common {
+	status = "okay";
+};
+
+&vcodec {
+	status = "okay";
+};
+
 &topckgen {
 	clocks = <&univpll>, <&uart_clk>, <&firmware_axi>;
 	clock-names = "univpll", "clk26m", "axi";

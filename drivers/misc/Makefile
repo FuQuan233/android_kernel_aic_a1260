@@ -78,6 +78,6 @@ obj-y				+= amd-sbi/
 obj-$(CONFIG_MISC_RP1)		+= rp1/
 obj-$(CONFIG_PKVM_SMC_FILTER)	+= pkvm-smc/
 obj-$(CONFIG_PKVM_IOMMU_TEMPLATE)  += pkvm-iommu-temp/
-obj-$(CONFIG_MT6580_VCODEC)	+= mt6580-vcodec.o
+obj-$(CONFIG_MTK_HYBRID_VCODEC)	+= mt6580-vcodec.o
 obj-$(CONFIG_MT6580_CONSYS)	+= mediatek/mt6580-connectivity/
 obj-$(CONFIG_AIC_A1260_IR)	+= a1260-ir.o

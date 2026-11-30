@@ -7,6 +7,7 @@
  *
  * Based on driver/iommu/mtk_iommu.c
  */
+#include <linux/bitfield.h>
 #include <linux/bug.h>
 #include <linux/clk.h>
 #include <linux/component.h>
@@ -27,6 +28,7 @@
 #include <linux/spinlock.h>
 #include <linux/string_choices.h>
 #include <asm/barrier.h>
+#include <dt-bindings/memory/mediatek,mt6572-memory-port.h>
 #include <dt-bindings/memory/mtk-memory-port.h>
 #include <dt-bindings/memory/mt2701-larb-port.h>
 #include <soc/mediatek/smi.h>
@@ -80,11 +82,19 @@ struct dma_iommu_mapping {
 
 #define REG_MMU_DCM				0x5f0
 #define F_MMU_DCM_ON				BIT(1)
+#define F_MT6572_MMU_DCM_ON			BIT(0)
 #define REG_MMU_CPE_DONE			0x60c
 #define F_DESC_VALID				0x2
 #define F_DESC_NONSEC				BIT(3)
 #define MT2701_M4U_TF_LARB(TF)			(6 - (((TF) >> 13) & 0x7))
 #define MT2701_M4U_TF_PORT(TF)			(((TF) >> 8) & 0xF)
+
+#define MT6572_MMU_INT_ID_PORT_ID		GENMASK(12, 8)
+#define MT6572_MMU_INT_ID_LARB_ID		GENMASK(14, 13)
+
+#define MT6572_M4U_TF_PORT(TF)			FIELD_GET(MT6572_MMU_INT_ID_PORT_ID, TF)
+#define MT6572_M4U_TF_LARB(TF)			(FIELD_GET(MT6572_MMU_INT_ID_LARB_ID, TF) - 1)
+
 /* MTK generation one iommu HW only support 4K size mapping */
 #define MT2701_IOMMU_PAGE_SHIFT			12
 #define MT2701_IOMMU_PAGE_SIZE			(1UL << MT2701_IOMMU_PAGE_SHIFT)
@@ -95,6 +105,13 @@ struct dma_iommu_mapping {
  * mapping. So the pagetable size should be exactly as 4M.
  */
 #define M2701_IOMMU_PGT_SIZE			SZ_4M
+#define MT6572_IOMMU_IOVA_SIZE			SZ_512M
+#define MT6572_IOMMU_IOVA_START			SZ_256K
+
+enum mtk_iommu_type {
+	MTK_IOMMU_MT6572,
+	MTK_IOMMU_V1,
+};
 
 struct mtk_iommu_v1_suspend_reg {
 	u32			standard_axi_mode;
@@ -116,12 +133,15 @@ struct mtk_iommu_v1_data {
 	struct mtk_smi_larb_iommu	larb_imu[MTK_LARB_NR_MAX];
 
 	struct mtk_iommu_v1_suspend_reg	reg;
+
+	enum mtk_iommu_type type;
 };
 
 struct mtk_iommu_v1_domain {
 	spinlock_t			pgtlock; /* lock for page table */
 	struct iommu_domain		domain;
 	u32				*pgt_va;
+	size_t				pgt_size;
 	dma_addr_t			pgt_pa;
 	struct mtk_iommu_v1_data	*data;
 };
@@ -161,17 +181,22 @@ static inline int mt2701_m4u_to_larb(int id)
 	return 0;
 }
 
-static inline int mt2701_m4u_to_port(int id)
+static int mtk_iommu_v1_port_to_larb(const struct mtk_iommu_v1_data *data,
+				     unsigned int id)
 {
-	int larb = mt2701_m4u_to_larb(id);
-
-	return id - mt2701_m4u_in_larb[larb];
+	if (data->type == MTK_IOMMU_MT6572)
+		return 0;
+	return mt2701_m4u_to_larb(id);
 }
 
 static void mtk_iommu_v1_tlb_flush_all(struct mtk_iommu_v1_data *data)
 {
-	writel_relaxed(F_INVLD_EN1 | F_INVLD_EN0,
-			data->base + REG_MMU_INV_SEL);
+	u32 val = F_INVLD_EN0;
+
+	if (data->type == MTK_IOMMU_V1)
+		val |= F_INVLD_EN1;
+
+	writel_relaxed(val, data->base + REG_MMU_INV_SEL);
 	writel_relaxed(F_ALL_INVLD, data->base + REG_MMU_INVALIDATE);
 	wmb(); /* Make sure the tlb flush all done */
 }
@@ -180,25 +205,33 @@ static void mtk_iommu_v1_tlb_flush_range(struct mtk_iommu_v1_data *data,
 					 unsigned long iova, size_t size)
 {
 	int ret;
-	u32 tmp;
+	u32 tmp, val = F_INVLD_EN0;
 
-	writel_relaxed(F_INVLD_EN1 | F_INVLD_EN0,
-		data->base + REG_MMU_INV_SEL);
+	if (data->type == MTK_IOMMU_V1)
+		val |= F_INVLD_EN1;
+
+	writel_relaxed(val, data->base + REG_MMU_INV_SEL);
 	writel_relaxed(iova & F_MMU_FAULT_VA_MSK,
 		data->base + REG_MMU_INVLD_START_A);
 	writel_relaxed((iova + size - 1) & F_MMU_FAULT_VA_MSK,
 		data->base + REG_MMU_INVLD_END_A);
 	writel_relaxed(F_MMU_INV_RANGE, data->base + REG_MMU_INVALIDATE);
 
-	ret = readl_poll_timeout_atomic(data->base + REG_MMU_CPE_DONE,
-				tmp, tmp != 0, 10, 100000);
-	if (ret) {
-		dev_warn(data->dev,
-			 "Partial TLB flush timed out, falling back to full flush\n");
-		mtk_iommu_v1_tlb_flush_all(data);
+	if (data->type == MTK_IOMMU_V1) {
+		ret = readl_poll_timeout_atomic(data->base + REG_MMU_CPE_DONE,
+						tmp, tmp != 0, 10, 100000);
+		if (ret) {
+			dev_warn(data->dev,
+				 "Partial TLB flush timed out, falling back to full flush\n");
+			mtk_iommu_v1_tlb_flush_all(data);
+		}
+
+		/* Clear the CPE status */
+		writel_relaxed(0, data->base + REG_MMU_CPE_DONE);
+	} else {
+		/* Make sure the TLB flush is done */
+		wmb();
 	}
-	/* Clear the CPE status */
-	writel_relaxed(0, data->base + REG_MMU_CPE_DONE);
 }
 
 static irqreturn_t mtk_iommu_v1_isr(int irq, void *dev_id)
@@ -215,15 +248,21 @@ static irqreturn_t mtk_iommu_v1_isr(int irq, void *dev_id)
 	fault_iova &= F_MMU_FAULT_VA_MSK;
 	fault_pa = readl_relaxed(data->base + REG_MMU_INVLD_PA);
 	regval = readl_relaxed(data->base + REG_MMU_INT_ID);
-	fault_larb = MT2701_M4U_TF_LARB(regval);
-	fault_port = MT2701_M4U_TF_PORT(regval);
+
+	if (data->type == MTK_IOMMU_V1) {
+		fault_larb = MT2701_M4U_TF_LARB(regval);
+		fault_port = MT2701_M4U_TF_PORT(regval);
+	} else {
+		fault_larb = MT6572_M4U_TF_LARB(regval);
+		fault_port = MT6572_M4U_TF_PORT(regval);
+	}
 
 	/*
 	 * MTK v1 iommu HW could not determine whether the fault is read or
 	 * write fault, report as read fault.
 	 */
-	if (report_iommu_fault(&dom->domain, data->dev, fault_iova,
-			IOMMU_FAULT_READ))
+	if (!dom || report_iommu_fault(&dom->domain, data->dev, fault_iova,
+				       IOMMU_FAULT_READ))
 		dev_err_ratelimited(data->dev,
 			"fault type=0x%x iova=0x%x pa=0x%x larb=%d port=%d\n",
 			int_state, fault_iova, fault_pa,
@@ -248,8 +287,8 @@ static void mtk_iommu_v1_config(struct mtk_iommu_v1_data *data,
 	int i;
 
 	for (i = 0; i < fwspec->num_ids; ++i) {
-		larbid = mt2701_m4u_to_larb(fwspec->ids[i]);
-		portid = mt2701_m4u_to_port(fwspec->ids[i]);
+		larbid = mtk_iommu_v1_port_to_larb(data, fwspec->ids[i]);
+		portid = fwspec->ids[i] - mt2701_m4u_in_larb[larbid];
 		larb_mmu = &data->larb_imu[larbid];
 
 		dev_dbg(dev, "%s iommu port: %d\n",
@@ -268,7 +307,7 @@ static int mtk_iommu_v1_domain_finalise(struct mtk_iommu_v1_data *data)
 
 	spin_lock_init(&dom->pgtlock);
 
-	dom->pgt_va = dma_alloc_coherent(data->dev, M2701_IOMMU_PGT_SIZE,
+	dom->pgt_va = dma_alloc_coherent(data->dev, dom->pgt_size,
 					 &dom->pgt_pa, GFP_KERNEL);
 	if (!dom->pgt_va)
 		return -ENOMEM;
@@ -282,6 +321,7 @@ static int mtk_iommu_v1_domain_finalise(struct mtk_iommu_v1_data *data)
 
 static struct iommu_domain *mtk_iommu_v1_domain_alloc_paging(struct device *dev)
 {
+	struct mtk_iommu_v1_data *data = dev_iommu_priv_get(dev);
 	struct mtk_iommu_v1_domain *dom;
 
 	dom = kzalloc(sizeof(*dom), GFP_KERNEL);
@@ -289,6 +329,14 @@ static struct iommu_domain *mtk_iommu_v1_domain_alloc_paging(struct device *dev)
 		return NULL;
 
 	dom->domain.pgsize_bitmap = MT2701_IOMMU_PAGE_SIZE;
+	dom->pgt_size = M2701_IOMMU_PGT_SIZE;
+	if (data->type == MTK_IOMMU_MT6572) {
+		dom->pgt_size = MT6572_IOMMU_IOVA_SIZE / MT2701_IOMMU_PAGE_SIZE *
+				sizeof(*dom->pgt_va);
+		dom->domain.geometry.aperture_start = MT6572_IOMMU_IOVA_START;
+		dom->domain.geometry.aperture_end = MT6572_IOMMU_IOVA_SIZE - 1;
+		dom->domain.geometry.force_aperture = true;
+	}
 
 	return &dom->domain;
 }
@@ -298,9 +346,10 @@ static void mtk_iommu_v1_domain_free(struct iommu_domain *domain)
 	struct mtk_iommu_v1_domain *dom = to_mtk_domain(domain);
 	struct mtk_iommu_v1_data *data = dom->data;
 
-	dma_free_coherent(data->dev, M2701_IOMMU_PGT_SIZE,
-			dom->pgt_va, dom->pgt_pa);
-	kfree(to_mtk_domain(domain));
+	if (dom->pgt_va)
+		dma_free_coherent(data->dev, dom->pgt_size,
+				  dom->pgt_va, dom->pgt_pa);
+	kfree(dom);
 }
 
 static int mtk_iommu_v1_attach_device(struct iommu_domain *domain, struct device *dev)
@@ -312,7 +361,7 @@ static int mtk_iommu_v1_attach_device(struct iommu_domain *domain, struct device
 
 	/* Only allow the domain created internally. */
 	mtk_mapping = data->mapping;
-	if (mtk_mapping->domain != domain)
+	if (!mtk_mapping || mtk_mapping->domain != domain)
 		return 0;
 
 	if (!data->m4u_dom) {
@@ -355,7 +404,11 @@ static int mtk_iommu_v1_map(struct iommu_domain *domain, unsigned long iova,
 	unsigned int i;
 	u32 *pgt_base_iova = dom->pgt_va + (iova  >> MT2701_IOMMU_PAGE_SHIFT);
 	u32 pabase = (u32)paddr;
+	size_t first = iova >> MT2701_IOMMU_PAGE_SHIFT;
+	size_t entries = dom->pgt_size / sizeof(*pgt_base_iova);
 
+	if (first >= entries || pgcount > entries - first)
+		return -ERANGE;
 	spin_lock_irqsave(&dom->pgtlock, flags);
 	for (i = 0; i < pgcount; i++) {
 		if (pgt_base_iova[i])
@@ -367,7 +420,8 @@ static int mtk_iommu_v1_map(struct iommu_domain *domain, unsigned long iova,
 	spin_unlock_irqrestore(&dom->pgtlock, flags);
 
 	*mapped = i * MT2701_IOMMU_PAGE_SIZE;
-	mtk_iommu_v1_tlb_flush_range(dom->data, iova, *mapped);
+	if (*mapped)
+		mtk_iommu_v1_tlb_flush_range(dom->data, iova, *mapped);
 
 	return i == pgcount ? 0 : -EEXIST;
 }
@@ -380,7 +434,11 @@ static size_t mtk_iommu_v1_unmap(struct iommu_domain *domain, unsigned long iova
 	unsigned long flags;
 	u32 *pgt_base_iova = dom->pgt_va + (iova  >> MT2701_IOMMU_PAGE_SHIFT);
 	size_t size = pgcount * MT2701_IOMMU_PAGE_SIZE;
+	size_t first = iova >> MT2701_IOMMU_PAGE_SHIFT;
+	size_t entries = dom->pgt_size / sizeof(*pgt_base_iova);
 
+	if (first >= entries || pgcount > entries - first)
+		return 0;
 	spin_lock_irqsave(&dom->pgtlock, flags);
 	memset(pgt_base_iova, 0, pgcount * sizeof(u32));
 	spin_unlock_irqrestore(&dom->pgtlock, flags);
@@ -396,6 +454,8 @@ static phys_addr_t mtk_iommu_v1_iova_to_phys(struct iommu_domain *domain, dma_ad
 	unsigned long flags;
 	phys_addr_t pa;
 
+	if (iova >> MT2701_IOMMU_PAGE_SHIFT >= dom->pgt_size / sizeof(*dom->pgt_va))
+		return 0;
 	spin_lock_irqsave(&dom->pgtlock, flags);
 	pa = *(dom->pgt_va + (iova >> MT2701_IOMMU_PAGE_SHIFT));
 	pa = pa & (~(MT2701_IOMMU_PAGE_SIZE - 1));
@@ -410,44 +470,20 @@ static const struct iommu_ops mtk_iommu_v1_ops;
  * MTK generation one iommu HW only support one iommu domain, and all the client
  * sharing the same iova address space.
  */
-static int mtk_iommu_v1_create_mapping(struct device *dev,
-				       const struct of_phandle_args *args)
+static int mtk_iommu_v1_create_mapping(struct device *dev)
 {
 	struct mtk_iommu_v1_data *data;
-	struct platform_device *m4updev;
 	struct dma_iommu_mapping *mtk_mapping;
-	int ret;
-
-	if (args->args_count != 1) {
-		dev_err(dev, "invalid #iommu-cells(%d) property for IOMMU\n",
-			args->args_count);
-		return -EINVAL;
-	}
-
-	ret = iommu_fwspec_init(dev, of_fwnode_handle(args->np));
-	if (ret)
-		return ret;
-
-	if (!dev_iommu_priv_get(dev)) {
-		/* Get the m4u device */
-		m4updev = of_find_device_by_node(args->np);
-		if (WARN_ON(!m4updev))
-			return -EINVAL;
-
-		dev_iommu_priv_set(dev, platform_get_drvdata(m4updev));
-
-		put_device(&m4updev->dev);
-	}
-
-	ret = iommu_fwspec_add_ids(dev, args->args, 1);
-	if (ret)
-		return ret;
 
 	data = dev_iommu_priv_get(dev);
 	mtk_mapping = data->mapping;
 	if (!mtk_mapping) {
-		/* MTK iommu support 4GB iova address space. */
-		mtk_mapping = arm_iommu_create_mapping(dev, 0, 1ULL << 32);
+		if (data->type == MTK_IOMMU_MT6572)
+			mtk_mapping = arm_iommu_create_mapping(dev, MT6572_IOMMU_IOVA_START,
+							       MT6572_IOMMU_IOVA_SIZE -
+							       MT6572_IOMMU_IOVA_START);
+		else
+			mtk_mapping = arm_iommu_create_mapping(dev, 0, 1ULL << 32);
 		if (IS_ERR(mtk_mapping))
 			return PTR_ERR(mtk_mapping);
 
@@ -459,39 +495,24 @@ static int mtk_iommu_v1_create_mapping(struct device *dev,
 
 static struct iommu_device *mtk_iommu_v1_probe_device(struct device *dev)
 {
-	struct iommu_fwspec *fwspec = NULL;
-	struct of_phandle_args iommu_spec;
+	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
 	struct mtk_iommu_v1_data *data;
-	int err, idx = 0, larbid, larbidx;
+	int idx, larbid, larbidx;
 	struct device_link *link;
 	struct device *larbdev;
 
-	while (!of_parse_phandle_with_args(dev->of_node, "iommus",
-					   "#iommu-cells",
-					   idx, &iommu_spec)) {
-
-		err = mtk_iommu_v1_create_mapping(dev, &iommu_spec);
-		of_node_put(iommu_spec.np);
-		if (err)
-			return ERR_PTR(err);
-
-		/* dev->iommu_fwspec might have changed */
-		fwspec = dev_iommu_fwspec_get(dev);
-		idx++;
-	}
-
-	if (!fwspec)
+	if (!fwspec || !fwspec->num_ids)
 		return ERR_PTR(-ENODEV);
 
 	data = dev_iommu_priv_get(dev);
 
 	/* Link the consumer device with the smi-larb device(supplier) */
-	larbid = mt2701_m4u_to_larb(fwspec->ids[0]);
+	larbid = mtk_iommu_v1_port_to_larb(data, fwspec->ids[0]);
 	if (larbid >= MT2701_LARB_NR_MAX)
 		return ERR_PTR(-EINVAL);
 
 	for (idx = 1; idx < fwspec->num_ids; idx++) {
-		larbidx = mt2701_m4u_to_larb(fwspec->ids[idx]);
+		larbidx = mtk_iommu_v1_port_to_larb(data, fwspec->ids[idx]);
 		if (larbid != larbidx) {
 			dev_err(dev, "Can only use one larb. Fail@larb%d-%d.\n",
 				larbid, larbidx);
@@ -516,9 +537,15 @@ static void mtk_iommu_v1_probe_finalize(struct device *dev)
 	__maybe_unused struct mtk_iommu_v1_data *data = dev_iommu_priv_get(dev);
 	int err;
 
+	err = mtk_iommu_v1_create_mapping(dev);
+	if (err) {
+		dev_err(dev, "Can't create IOMMU mapping - DMA-OPS will not work\n");
+		return;
+	}
+
 	err = arm_iommu_attach_device(dev, data->mapping);
 	if (err)
-		dev_err(dev, "Can't create IOMMU mapping - DMA-OPS will not work\n");
+		dev_err(dev, "Can't attach to IOMMU mapping - DMA-OPS will not work\n");
 }
 
 static void mtk_iommu_v1_release_device(struct device *dev)
@@ -529,9 +556,46 @@ static void mtk_iommu_v1_release_device(struct device *dev)
 	unsigned int larbid;
 
 	data = dev_iommu_priv_get(dev);
-	larbid = mt2701_m4u_to_larb(fwspec->ids[0]);
+	larbid = mtk_iommu_v1_port_to_larb(data, fwspec->ids[0]);
 	larbdev = data->larb_imu[larbid].dev;
 	device_link_remove(dev, larbdev);
+}
+
+static int mtk_iommu_v1_of_xlate(struct device *dev,
+				 const struct of_phandle_args *args)
+{
+	struct mtk_iommu_v1_data *data;
+	struct platform_device *m4updev;
+	int ret;
+
+	if (args->args_count != 1) {
+		dev_err(dev, "invalid #iommu-cells(%d) property for IOMMU\n",
+			args->args_count);
+		return -EINVAL;
+	}
+
+	ret = iommu_fwspec_init(dev, of_fwnode_handle(args->np));
+	if (ret)
+		return ret;
+
+	data = dev_iommu_priv_get(dev);
+	if (!data) {
+		m4updev = of_find_device_by_node(args->np);
+		if (!m4updev)
+			return -EPROBE_DEFER;
+
+		data = platform_get_drvdata(m4updev);
+		put_device(&m4updev->dev);
+		if (!data)
+			return -EPROBE_DEFER;
+		dev_iommu_priv_set(dev, data);
+	}
+
+	if (data->type == MTK_IOMMU_MT6572 &&
+	    args->args[0] > M4U_PORT_VENC_REC_VDEC_WDMA)
+		return -EINVAL;
+
+	return iommu_fwspec_add_ids(dev, args->args, 1);
 }
 
 static int mtk_iommu_v1_hw_init(const struct mtk_iommu_v1_data *data)
@@ -545,7 +609,10 @@ static int mtk_iommu_v1_hw_init(const struct mtk_iommu_v1_data *data)
 		return ret;
 	}
 
-	regval = F_MMU_CTRL_COHERENT_EN | F_MMU_TF_PROTECT_SEL(2);
+	regval = F_MMU_TF_PROTECT_SEL(2);
+	if (data->type == MTK_IOMMU_V1)
+		regval |= F_MMU_CTRL_COHERENT_EN;
+
 	writel_relaxed(regval, data->base + REG_MMU_CTRL_REG);
 
 	regval = F_INT_TRANSLATION_FAULT |
@@ -562,7 +629,8 @@ static int mtk_iommu_v1_hw_init(const struct mtk_iommu_v1_data *data)
 	writel_relaxed(data->protect_base,
 			data->base + REG_MMU_IVRP_PADDR);
 
-	writel_relaxed(F_MMU_DCM_ON, data->base + REG_MMU_DCM);
+	regval = data->type == MTK_IOMMU_MT6572 ? F_MT6572_MMU_DCM_ON : F_MMU_DCM_ON;
+	writel_relaxed(regval, data->base + REG_MMU_DCM);
 
 	if (devm_request_irq(data->dev, data->irq, mtk_iommu_v1_isr, 0,
 			     dev_name(data->dev), (void *)data)) {
@@ -582,6 +650,7 @@ static const struct iommu_ops mtk_iommu_v1_ops = {
 	.probe_finalize = mtk_iommu_v1_probe_finalize,
 	.release_device	= mtk_iommu_v1_release_device,
 	.device_group	= generic_device_group,
+	.of_xlate	= mtk_iommu_v1_of_xlate,
 	.owner          = THIS_MODULE,
 	.default_domain_ops = &(const struct iommu_domain_ops) {
 		.attach_dev	= mtk_iommu_v1_attach_device,
@@ -593,7 +662,8 @@ static const struct iommu_ops mtk_iommu_v1_ops = {
 };
 
 static const struct of_device_id mtk_iommu_v1_of_ids[] = {
-	{ .compatible = "mediatek,mt2701-m4u", },
+	{ .compatible = "mediatek,mt2701-m4u", .data = (void *)MTK_IOMMU_V1 },
+	{ .compatible = "mediatek,mt6572-m4u", .data = (void *)MTK_IOMMU_MT6572 },
 	{}
 };
 MODULE_DEVICE_TABLE(of, mtk_iommu_v1_of_ids);
@@ -617,6 +687,7 @@ static int mtk_iommu_v1_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	data->dev = dev;
+	data->type = (enum mtk_iommu_type)(uintptr_t)of_device_get_match_data(dev);
 
 	/* Protect memory. HW will access here while translation fault.*/
 	protect = devm_kcalloc(dev, 2, MTK_PROTECT_PA_ALIGN,
@@ -634,7 +705,11 @@ static int mtk_iommu_v1_probe(struct platform_device *pdev)
 	if (data->irq < 0)
 		return data->irq;
 
-	data->bclk = devm_clk_get(dev, "bclk");
+	/* The MT6572 M4U bus clock follows the multimedia power domain. */
+	if (data->type == MTK_IOMMU_MT6572)
+		data->bclk = devm_clk_get_optional(dev, "bclk");
+	else
+		data->bclk = devm_clk_get(dev, "bclk");
 	if (IS_ERR(data->bclk))
 		return PTR_ERR(data->bclk);
 
@@ -745,7 +820,8 @@ static int __maybe_unused mtk_iommu_v1_resume(struct device *dev)
 	struct mtk_iommu_v1_suspend_reg *reg = &data->reg;
 	void __iomem *base = data->base;
 
-	writel_relaxed(data->m4u_dom->pgt_pa, base + REG_MMU_PT_BASE_ADDR);
+	if (data->m4u_dom)
+		writel_relaxed(data->m4u_dom->pgt_pa, base + REG_MMU_PT_BASE_ADDR);
 	writel_relaxed(reg->standard_axi_mode,
 		       base + REG_MMU_STANDARD_AXI_MODE);
 	writel_relaxed(reg->dcm_dis, base + REG_MMU_DCM);

@@ -65,6 +65,8 @@ struct mt6580_vcodec_buffer {
  * resource. mmap at MMAP_REGS may cover the two VDEC pages or its second
  * page alone; mmap at MMAP_AUX may cover the one auxiliary page. A mapping
  * spanning the logical boundary between resources is rejected.
+ * On MT6572, VDEC is a single page at 0x14017000. The same auxiliary
+ * offset maps the single encoder page at 0x14016000.
  *
  * The OAL header is four u32 words: completed, timeout, count, status_ptr.
  * Only owned coherent buffers are accepted. The registered offsets, not
@@ -104,8 +106,9 @@ struct mt6580_vcodec_oal {
  * the result; RELEASE frees its record, returning EALREADY after completion.
  * ACQUIRE may replace a finished record with the same cookie. Completed
  * records are bounded to 64 per open file; callers must release old cookies.
- * An abort requires a new real ISP-domain OFF notification. If stopping
- * cannot be proven, or power release fails, the device latches a fault,
+ * On MT6580 an abort requires a new ISP-domain OFF notification. MT6572
+ * has no equivalent reset proof. If stopping cannot be proven, or power
+ * release fails, the device latches a fault,
  * retains all possibly active DMA buffers and its wake source until reboot,
  * and rejects subsequent acquisitions/buffer operations with EIO.
  * No decode work is fabricated for an unknown/unsupported request.
@@ -129,12 +132,15 @@ struct mt6580_vcodec_job {
 #define MT6580_VCODEC_OAL_UNBIND _IO('V', 0x87)
 
 #define MT6580_VCODEC_CAP_M4U (1U << 0)
+#define MT6580_VCODEC_CAP_MT6572 (1U << 1)
 
 /**
  * struct mt6580_vcodec_caps - read-only native engine and M4U configuration
  * @driver_mask: bit N indicates native driver_type N, not a video format
- * @larb1_ports: bit N indicates bound LARB1 port N from the device fwspec
- * @flags: MT6580_VCODEC_CAP_M4U proves an attached matching ARM DMA/M4U domain
+ * @larb1_ports: bit N indicates bound port N in the codec's LARB
+ *               (LARB1 on MT6580, LARB0 on MT6572)
+ * @flags: MT6580_VCODEC_CAP_M4U identifies the attached ARM DMA/M4U domain;
+ *         MT6580_VCODEC_CAP_MT6572 identifies the MT6572 register layout
  * @reserved: output zero
  *
  * GET_CAPS ignores the input buffer and only copies these four output words.

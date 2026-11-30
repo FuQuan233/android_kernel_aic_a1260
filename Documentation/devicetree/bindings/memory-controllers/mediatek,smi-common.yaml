@@ -15,7 +15,7 @@ description: |
 
   MediaTek SMI have two generations of HW architecture, here is the list
   which generation the SoCs use:
-  generation 1: mt2701 and mt7623.
+  generation 1: mt2701, mt6572 and mt7623.
   generation 2: mt2712, mt6580, mt6779, mt8167, mt8173, mt8183, mt8186, mt8188, mt8192 and mt8195.
 
   There's slight differences between the two SMI, for generation 2, the
@@ -31,6 +31,7 @@ properties:
       - enum:
           - mediatek,mt2701-smi-common
           - mediatek,mt2712-smi-common
+          - mediatek,mt6572-smi-common
           - mediatek,mt6580-smi-common
           - mediatek,mt6779-smi-common
           - mediatek,mt6795-smi-common
@@ -82,11 +83,26 @@ properties:
 required:
   - compatible
   - reg
-  - power-domains
   - clocks
   - clock-names
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          const: mediatek,mt6572-smi-common
+    then:
+      properties:
+        clocks:
+          maxItems: 2
+        clock-names:
+          items:
+            - const: apb
+            - const: smi
+    else:
+      required:
+        - power-domains
+
   - if:  # only for gen1 HW
       properties:
         compatible:

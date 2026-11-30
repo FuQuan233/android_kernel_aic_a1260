@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/misc/mediatek,mt6572-vcodec.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6572 hybrid video codec
+
+maintainers:
+  - MediaTek Linux Team <linux-mediatek@lists.infradead.org>
+
+properties:
+  compatible:
+    const: mediatek,mt6572-vcodec
+
+  reg:
+    items:
+      - description: Decoder register bank
+      - description: Encoder register bank
+
+  reg-names:
+    items:
+      - const: vdec
+      - const: venc
+
+  interrupts:
+    items:
+      - description: Decoder interrupt
+      - description: Encoder interrupt
+
+  interrupt-names:
+    items:
+      - const: vdec
+      - const: venc
+
+  clocks:
+    maxItems: 1
+
+  clock-names:
+    const: vcodec
+
+  iommus:
+    items:
+      - description: Encoder bitstream and decoder postprocessing
+      - description: Encoder motion vectors and quantization
+      - description: Encoder motion compensation
+      - description: Shared codec command DMA
+      - description: Encoder reconstruction and decoder write DMA
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+  - clocks
+  - clock-names
+  - iommus
+
+additionalProperties: false

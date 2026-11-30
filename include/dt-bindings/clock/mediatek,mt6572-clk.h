@@ -23,4 +23,9 @@
 #define CLK_TOP_AUXADC		78
 #define CLK_TOP_CPU		79
 
+/* Multimedia clock controller outputs. */
+#define CLK_MM_SMI_COMMON	0
+#define CLK_MM_SMI_LARB0	1
+#define CLK_MM_VCODEC		2
+
 #endif

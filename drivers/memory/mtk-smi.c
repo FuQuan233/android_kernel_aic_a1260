@@ -18,6 +18,7 @@
 #include <linux/soc/mediatek/mtk_sip_svc.h>
 #include <soc/mediatek/smi.h>
 #include <dt-bindings/memory/mt2701-larb-port.h>
+#include <dt-bindings/memory/mediatek,mt6572-memory-port.h>
 #include <dt-bindings/memory/mtk-memory-port.h>
 
 /* SMI COMMON */
@@ -496,6 +497,11 @@ static const struct mtk_smi_larb_gen mtk_smi_larb_mt2701 = {
 	.config_port = mtk_smi_larb_config_port_gen1,
 };
 
+static const struct mtk_smi_larb_gen mtk_smi_larb_mt6572 = {
+	.port_in_larb = { 0, M4U_PORT_VENC_REC_VDEC_WDMA + 1 },
+	.config_port = mtk_smi_larb_config_port_gen1,
+};
+
 static const struct mtk_smi_larb_gen mtk_smi_larb_mt2712 = {
 	.config_port                = mtk_smi_larb_config_port_gen2_general,
 	.larb_direct_to_common_mask = BIT(8) | BIT(9),      /* bdpsys */
@@ -563,6 +569,7 @@ static const struct mtk_smi_larb_gen mtk_smi_larb_mt8195 = {
 static const struct of_device_id mtk_smi_larb_of_ids[] = {
 	{.compatible = "mediatek,mt6580-smi-larb", .data = &mtk_smi_larb_mt6580},
 	{.compatible = "mediatek,mt2701-smi-larb", .data = &mtk_smi_larb_mt2701},
+	{.compatible = "mediatek,mt6572-smi-larb", .data = &mtk_smi_larb_mt6572},
 	{.compatible = "mediatek,mt2712-smi-larb", .data = &mtk_smi_larb_mt2712},
 	{.compatible = "mediatek,mt6779-smi-larb", .data = &mtk_smi_larb_mt6779},
 	{.compatible = "mediatek,mt6795-smi-larb", .data = &mtk_smi_larb_mt8173},
@@ -831,6 +838,10 @@ static const struct mtk_smi_common_plat mtk_smi_common_gen1 = {
 	.type     = MTK_SMI_GEN1,
 };
 
+static const struct mtk_smi_common_plat mtk_smi_common_mt6572 = {
+	.type     = MTK_SMI_GEN1,
+};
+
 static const struct mtk_smi_common_plat mtk_smi_common_gen2 = {
 	.type	  = MTK_SMI_GEN2,
 };
@@ -920,6 +931,7 @@ static const struct mtk_smi_common_plat mtk_smi_common_mt6580 = {
 static const struct of_device_id mtk_smi_common_of_ids[] = {
 	{.compatible = "mediatek,mt6580-smi-common", .data = &mtk_smi_common_mt6580},
 	{.compatible = "mediatek,mt2701-smi-common", .data = &mtk_smi_common_gen1},
+	{.compatible = "mediatek,mt6572-smi-common", .data = &mtk_smi_common_mt6572},
 	{.compatible = "mediatek,mt2712-smi-common", .data = &mtk_smi_common_gen2},
 	{.compatible = "mediatek,mt6779-smi-common", .data = &mtk_smi_common_mt6779},
 	{.compatible = "mediatek,mt6795-smi-common", .data = &mtk_smi_common_mt6795},
@@ -972,9 +984,11 @@ static int mtk_smi_common_probe(struct platform_device *pdev)
 		if (IS_ERR(common->smi_ao_base))
 			return PTR_ERR(common->smi_ao_base);
 
-		common->clk_async = devm_clk_get_enabled(dev, "async");
-		if (IS_ERR(common->clk_async))
-			return PTR_ERR(common->clk_async);
+		if (common->plat != &mtk_smi_common_mt6572) {
+			common->clk_async = devm_clk_get_enabled(dev, "async");
+			if (IS_ERR(common->clk_async))
+				return PTR_ERR(common->clk_async);
+		}
 	} else {
 		common->base = devm_platform_ioremap_resource(pdev, 0);
 		if (IS_ERR(common->base))
