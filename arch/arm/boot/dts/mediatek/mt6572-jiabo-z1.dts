@@ -10,6 +10,15 @@
 	model = "Jiabo Z1";
 	compatible = "jiabo,z1", "mediatek,mt6572";
 
+	arch-timer {
+		compatible = "arm,armv7-timer";
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_LOW)>;
+		clock-frequency = <13000000>;
+		arm,cpu-registers-not-fw-configured;
+		arm,no-tick-in-suspend;
+	};
+
 	aliases {
 		i2c1 = &i2c1;
 		mmc0 = &mmc0;
