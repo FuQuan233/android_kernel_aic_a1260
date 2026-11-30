@@ -616,8 +616,12 @@ static void simpledrm_lk_update(struct drm_plane *plane, struct drm_framebuffer 
 		if (!ret) {
 			/* The two buffers may have different damage histories. */
 			drm_rect_fp_to_int(&src, &plane_state->src);
-			ret = drm_fb_blit(&dst, &sysfb->fb_pitch, sysfb->fb_format->format,
-					  shadow->data, fb, &src, &shadow->fmtcnv_state);
+			/* OVL ignores the alpha byte in XBGR8888 scanout. */
+			if (fb->format->format == DRM_FORMAT_ABGR8888)
+				drm_fb_memcpy(&dst, &sysfb->fb_pitch, shadow->data, fb, &src);
+			else
+				ret = drm_fb_blit(&dst, &sysfb->fb_pitch, sysfb->fb_format->format,
+						  shadow->data, fb, &src, &shadow->fmtcnv_state);
 			drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
 		}
 	} else {
@@ -849,6 +853,14 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 		drm_err(dev, "no simplefb configuration found\n");
 		return ERR_PTR(-ENODEV);
 	}
+	if (sdev->lk_scanout) {
+		if (!mem || format->format != DRM_FORMAT_RGB565)
+			return ERR_PTR(-EINVAL);
+
+		/* Linux reprograms OVL as XBGR8888 with its first page flip. */
+		format = drm_format_info(DRM_FORMAT_XBGR8888);
+		stride = 0;
+	}
 	if (!stride) {
 		stride = drm_format_info_min_pitch(format, 0, width);
 		if (drm_WARN_ON(dev, !stride))
@@ -946,6 +958,8 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 		/* Accept Android's RGBX and RGBA buffers for the RGB565 scanout. */
 		sdev->formats[nformats++] = DRM_FORMAT_XBGR8888;
 		sdev->formats[nformats++] = DRM_FORMAT_ABGR8888;
+	} else if (sdev->lk_scanout) {
+		sdev->formats[nformats++] = DRM_FORMAT_ABGR8888;
 	}
 
 	primary_plane = &sdev->primary_plane;
@@ -974,12 +988,10 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 		struct drm_display_mode *mode = &sysfb->fb_mode;
 		u32 period_ns;
 
-		if (!mem || sysfb->fb_format->format != DRM_FORMAT_RGB565)
-			return ERR_PTR(-EINVAL);
 		ret = drm_vblank_init(dev, 1);
 		if (ret)
 			return ERR_PTR(ret);
-		ret = mt6572_lk_scanout_init(sdev->lk_scanout, crtc, mem, (size_t)height * stride,
+		ret = mt6572_lk_scanout_init(sdev->lk_scanout, crtc, mem, stride, height,
 					    &period_ns);
 		if (ret)
 			return ERR_PTR(ret);

@@ -18,6 +18,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/regmap.h>
@@ -62,9 +63,16 @@
 #define OVL_LAYER_SCANOUT	BIT(3)
 #define OVL_L3_CON		0x090
 #define OVL_L3_SRCKEY_EN	BIT(30)
+#define OVL_L3_RGB_SWAP		BIT(25)
+#define OVL_L3_BYTE_SWAP	BIT(24)
+#define OVL_L3_FORMAT		GENMASK(15, 12)
+#define OVL_FORMAT_XRGB8888	4
+#define OVL_L3_ALPHA_EN		BIT(8)
 #define OVL_L3_SRC_SIZE		0x098
 #define OVL_L3_OFFSET		0x09c
 #define OVL_L3_ADDR		0x0a0
+#define OVL_L3_PITCH		0x0a4
+#define OVL_L3_SRC_PITCH	GENMASK(15, 0)
 #define OVL_RDMA3_CTRL		0x120
 
 #define RDMA_INT_ENABLE		0x000
@@ -119,8 +127,8 @@ static const u16 mt6572_mmsys_offsets[] = {
 	0x020, 0x030, 0x04c, 0x050, 0x054, 0x058, 0x120, 0x12c,
 };
 static const u16 mt6572_ovl_offsets[] = {
-	0x004, OVL_ROI_SIZE, 0x024, 0x028, 0x090, 0x094, 0x098, 0x09c,
-	OVL_L3_ADDR, 0x0a4, 0x128, 0x12c, 0x130,
+	0x004, OVL_ROI_SIZE, 0x024, 0x028, OVL_L3_CON, 0x094, OVL_L3_SRC_SIZE,
+	OVL_L3_OFFSET, OVL_L3_ADDR, OVL_L3_PITCH, 0x128, 0x12c, 0x130,
 };
 static const u16 mt6572_rdma_offsets[] = {
 	0x000, RDMA_SIZE_CON0, RDMA_SIZE_CON1, 0x01c, 0x024, 0x02c, 0x030,
@@ -179,6 +187,8 @@ struct mt6572_lk_dsi {
 	struct completion period_done;
 	struct drm_crtc *crtc;
 	size_t buffer_stride;
+	u32 scanout_con;
+	u32 scanout_pitch;
 	u64 first_frame_ns;
 	u32 period_ns;
 	unsigned int period_samples;
@@ -305,15 +315,22 @@ static void mt6572_lk_scanout_release(void *data)
 }
 
 int mt6572_lk_scanout_init(struct mt6572_lk_dsi *dsi, struct drm_crtc *crtc,
-			   const struct resource *mem, size_t buffer_size, u32 *period_ns)
+			   const struct resource *mem, unsigned int pitch, unsigned int height,
+			   u32 *period_ns)
 {
-	size_t stride = PAGE_ALIGN(buffer_size);
+	size_t buffer_size, stride;
 	resource_size_t address;
 	unsigned long flags;
 
+	if (!pitch || !height || pitch > FIELD_MAX(OVL_L3_SRC_PITCH) ||
+	    check_mul_overflow((size_t)pitch, (size_t)height, &buffer_size) ||
+	    buffer_size > SIZE_MAX - (PAGE_SIZE - 1))
+		return -EINVAL;
+
+	stride = PAGE_ALIGN(buffer_size);
 	if (dsi->irq <= 0 || mem->start != dsi->scanout ||
 	    resource_size(mem) < stride || resource_size(mem) - stride < buffer_size ||
-	    mem->start > U32_MAX || stride > U32_MAX - mem->start)
+	    mem->end > U32_MAX)
 		return -EINVAL;
 
 	mutex_lock(&dsi->flip_lock);
@@ -325,6 +342,13 @@ int mt6572_lk_scanout_init(struct mt6572_lk_dsi *dsi, struct drm_crtc *crtc,
 
 	dsi->front = address != dsi->scanout;
 	dsi->buffer_stride = stride;
+	dsi->scanout_con = readl(dsi->ovl + OVL_L3_CON);
+	dsi->scanout_con &= ~(OVL_L3_FORMAT | OVL_L3_ALPHA_EN | OVL_L3_BYTE_SWAP |
+			      OVL_L3_SRCKEY_EN);
+	dsi->scanout_con |= FIELD_PREP(OVL_L3_FORMAT, OVL_FORMAT_XRGB8888) | OVL_L3_RGB_SWAP;
+	dsi->scanout_pitch = readl(dsi->ovl + OVL_L3_PITCH);
+	dsi->scanout_pitch = (dsi->scanout_pitch & ~OVL_L3_SRC_PITCH) |
+			     FIELD_PREP(OVL_L3_SRC_PITCH, pitch);
 	dsi->crtc = crtc;
 	dsi->period_ns = 0;
 	dsi->period_samples = FRAME_PERIOD_SAMPLES;
@@ -384,6 +408,9 @@ int mt6572_lk_scanout_end(struct mt6572_lk_dsi *dsi, bool flip)
 	spin_lock_irqsave(&dsi->irq_lock, flags);
 	/* Flush the write-combined back buffer before publishing its address. */
 	wmb();
+	/* The first flip replaces LK's RGB565 format and address together. */
+	writel(dsi->scanout_con, dsi->ovl + OVL_L3_CON);
+	writel(dsi->scanout_pitch, dsi->ovl + OVL_L3_PITCH);
 	writel(dsi->scanout + (dsi->front ^ 1) * dsi->buffer_stride, dsi->ovl + OVL_L3_ADDR);
 	dsi->flip_pending = true;
 	writel((u32)~RDMA_FRAME_START, dsi->rdma + RDMA_INT_STATUS);

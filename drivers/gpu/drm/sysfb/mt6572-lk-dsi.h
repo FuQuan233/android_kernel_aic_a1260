@@ -16,7 +16,8 @@ struct resource;
 #if IS_REACHABLE(CONFIG_DRM_MT6572_LK_DSI)
 struct mt6572_lk_dsi *mt6572_lk_scanout_get(struct device *dev);
 int mt6572_lk_scanout_init(struct mt6572_lk_dsi *dsi, struct drm_crtc *crtc,
-			   const struct resource *mem, size_t buffer_size, u32 *period_ns);
+			   const struct resource *mem, unsigned int pitch, unsigned int height,
+			   u32 *period_ns);
 int mt6572_lk_scanout_begin(struct mt6572_lk_dsi *dsi, size_t *offset);
 int mt6572_lk_scanout_end(struct mt6572_lk_dsi *dsi, bool flip);
 void mt6572_lk_scanout_vblank(struct mt6572_lk_dsi *dsi, bool enable);
@@ -27,8 +28,8 @@ static inline struct mt6572_lk_dsi *mt6572_lk_scanout_get(struct device *dev)
 }
 
 static inline int mt6572_lk_scanout_init(struct mt6572_lk_dsi *dsi, struct drm_crtc *crtc,
-					const struct resource *mem, size_t buffer_size,
-					u32 *period_ns)
+					const struct resource *mem, unsigned int pitch,
+					unsigned int height, u32 *period_ns)
 {
 	return -ENODEV;
 }
