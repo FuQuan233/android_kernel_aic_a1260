@@ -94,6 +94,7 @@ struct mt6323_battery_sample {
 	int voltage_mv;
 	int ntc_mv;
 	int voltage_peak_mv;
+	bool charging;
 	bool present;
 	bool valid;
 };
@@ -295,6 +296,7 @@ static int mt6323_charger_check(struct mt6323_charger *chg,
 	sample->ntc_mv = mt6323_adc_read(chg->map, 5, MT6323_AUXADC_ADC3, 1);
 	if (sample->ntc_mv < 0)
 		return sample->ntc_mv;
+	sample->charging = chg->charge_enabled;
 	count = !chg->gauge.ready ? 5 : sample_due ? 15 : 1;
 	ret = mt6323_battery_read_voltage(chg, sample, count);
 	if (ret)
@@ -408,6 +410,8 @@ static void mt6323_battery_update(struct mt6323_charger *chg,
 				  time64_t now)
 {
 	struct mt6323_gauge *gauge = &chg->gauge;
+	time64_t boot_now = ktime_get_boottime_seconds();
+	time64_t sleep_sec;
 	int ocv, temp = 250;
 	u8 soc;
 	int ret;
@@ -445,11 +449,20 @@ static void mt6323_battery_update(struct mt6323_charger *chg,
 				dev_warn_ratelimited(chg->dev, "cannot read RTC SOC: %d\n", ret);
 		}
 		ocv = mt6323_battery_ocv(chg);
-		mt6323_gauge_seed(gauge, now, sample->voltage_mv, ocv, temp, chg->saved_soc);
+		mt6323_gauge_seed(gauge, now, boot_now, sample->voltage_mv,
+				  ocv, temp, chg->saved_soc);
 		dev_info(chg->dev, "BSP OAM gauge: %d%%, VBAT %d mV, wakeup OCV %d mV, RTC SOC %d\n",
 			 gauge->capacity, sample->voltage_mv, ocv, chg->saved_soc);
 	} else {
-		mt6323_gauge_update(gauge, now, sample->voltage_mv, temp, chg->online,
+		ocv = gauge->sleep_ocv;
+		sleep_sec = gauge->sleep_sec;
+		mt6323_gauge_build_curve(gauge, temp / 10);
+		if (mt6323_gauge_reconcile_sleep(gauge, sample->voltage_mv, sample->charging))
+			dev_info(chg->dev, "standby gauge: %lld s, OCV %d mV, VBAT %d mV, target SOC %d%%\n",
+				 sleep_sec, ocv, sample->voltage_mv, 100 - gauge->d5);
+		if (chg->online)
+			gauge->sleep_sec = 0;
+		mt6323_gauge_update(gauge, now, boot_now, sample->voltage_mv, chg->online,
 				    chg->battery_status == POWER_SUPPLY_STATUS_CHARGING,
 				    chg->battery_status == POWER_SUPPLY_STATUS_FULL);
 	}
@@ -800,7 +813,9 @@ static int mt6323_charger_suspend(struct device *dev)
 static int mt6323_charger_resume(struct device *dev)
 {
 	struct mt6323_charger *chg = dev_get_drvdata(dev);
+	time64_t sleep_sec;
 	ktime_t slept;
+	int ocv;
 
 	if (chg->irq > 0 && device_may_wakeup(dev))
 		disable_irq_wake(chg->irq);
@@ -808,8 +823,14 @@ static int mt6323_charger_resume(struct device *dev)
 		(ktime_get() - chg->suspend_awake);
 	if (slept >= NSEC_PER_SEC) {
 		mutex_lock(&chg->battery_lock);
+		sleep_sec = chg->gauge.sleep_sec;
+		ocv = mt6323_battery_ocv(chg);
 		mt6323_gauge_resume(&chg->gauge, ktime_divns(slept, NSEC_PER_SEC),
-				    chg->suspend_ocv, mt6323_battery_ocv(chg));
+				    chg->suspend_ocv, ocv);
+		if (sleep_sec < MT6323_SLEEP_REBASE_SEC &&
+		    chg->gauge.sleep_sec >= MT6323_SLEEP_REBASE_SEC)
+			dev_info(dev, "standby gauge: accumulated %lld s, OCV %d -> %d mV\n",
+				 chg->gauge.sleep_sec, chg->suspend_ocv, ocv);
 		mutex_unlock(&chg->battery_lock);
 	}
 	chg->battery_poll = 0;
