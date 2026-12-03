@@ -173,6 +173,11 @@
 			no-map;
 		};
 
+		cpu0_trace: suspend-trace@bec40000 {
+			reg = <0xbec40000 0x1000>;
+			no-map;
+		};
+
 		framebuffer@bfd00000 {
 			reg = <0xbfd00000 0x00028000>;
 			no-map;
@@ -278,6 +283,7 @@
 
 			keys {
 				compatible = "mediatek,mt6323-keys";
+					mediatek,long-press-mode = <1>;
 
 				power {
 					linux,keycodes = <KEY_POWER>;
@@ -408,6 +414,8 @@
 		clock-names = "spm", "memslp-dlyer";
 		mediatek,gic = <&gic>;
 		mediatek,wakeup-timer = <&timer>;
+		mediatek,cpu0-power-down;
+		memory-region = <&cpu0_trace>;
 		interrupts = <GIC_SPI 72 IRQ_TYPE_LEVEL_LOW>,
 			     <GIC_SPI 76 IRQ_TYPE_LEVEL_HIGH>;
 	};

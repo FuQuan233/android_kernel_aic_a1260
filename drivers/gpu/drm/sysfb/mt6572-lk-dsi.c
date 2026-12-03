@@ -25,6 +25,7 @@
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
 #include <linux/timekeeping.h>
+#include <trace/events/power.h>
 
 #include <drm/drm_crtc.h>
 #include <drm/drm_device.h>
@@ -747,9 +748,12 @@ static int mt6572_lk_dsi_phy_resume(struct mt6572_lk_dsi *dsi)
 	if (!phy)
 		return 0;
 
+	trace_suspend_resume(TPS("mt6572_dsi_phy_bandgap"), 0, true);
 	writel(saved[0], phy + MIPITX_BANDGAP);
 	writel(saved[6] | MIPITX_PAD_TIE_LOW, phy + MIPITX_TOP);
+	trace_suspend_resume(TPS("mt6572_dsi_phy_bandgap_delay"), 0, true);
 	usleep_range(1000, 1500);
+	trace_suspend_resume(TPS("mt6572_dsi_phy_pll_power"), 0, true);
 	writel(saved[1], phy + MIPITX_LDO);
 	writel(MIPITX_PLL_POWER_ON | MIPITX_PLL_ISOLATE, phy + MIPITX_PLL_POWER);
 	ret = readl_poll_timeout(phy + MIPITX_PLL_POWER, status,
@@ -761,6 +765,7 @@ static int mt6572_lk_dsi_phy_resume(struct mt6572_lk_dsi *dsi)
 	writel(saved[3], phy + MIPITX_CLOCK_LANE);
 	writel(saved[4], phy + MIPITX_DATA_LANE0);
 	writel(saved[5], phy + MIPITX_PLL);
+	trace_suspend_resume(TPS("mt6572_dsi_phy_pll_delay"), 0, true);
 	usleep_range(1000, 1500);
 	writel(saved[6], phy + MIPITX_TOP);
 	return 0;
@@ -853,6 +858,7 @@ static int mt6572_lk_dsi_resume_display(struct device *dev)
 	if (!dsi->suspended)
 		return 0;
 
+	trace_suspend_resume(TPS("mt6572_dsi_smi_clock"), 0, true);
 	ret = clk_enable(dsi->smi);
 	if (ret)
 		return ret;
@@ -864,6 +870,7 @@ static int mt6572_lk_dsi_resume_display(struct device *dev)
 	}
 
 	/* Restore only firmware gates. The SMI and codec clocks use CCF. */
+	trace_suspend_resume(TPS("mt6572_dsi_mmsys"), 0, true);
 	regmap_write(dsi->mmsys, MMSYS_CG0 + 4, ctx->cg0 & MMSYS_CG0_FIRMWARE);
 	regmap_write(dsi->mmsys, MMSYS_CG0 + 8, ~ctx->cg0 & MMSYS_CG0_FIRMWARE);
 	regmap_write(dsi->mmsys, MMSYS_CG1 + 4, ctx->cg1 & MMSYS_CG1_FIRMWARE);
@@ -871,6 +878,7 @@ static int mt6572_lk_dsi_resume_display(struct device *dev)
 	for (size_t i = 0; i < ARRAY_SIZE(mt6572_mmsys_offsets); i++)
 		regmap_write(dsi->mmsys, mt6572_mmsys_offsets[i], ctx->mmsys[i]);
 
+	trace_suspend_resume(TPS("mt6572_dsi_context"), 0, true);
 	writel(0, dsi->regs + DSI_START);
 	writel(0, dsi->regs + DSI_INTEN);
 	mt6572_lk_dsi_context_xfer(dsi, true);
@@ -878,9 +886,11 @@ static int mt6572_lk_dsi_resume_display(struct device *dev)
 	writel(ctx->mode & ~DSI_MODE_MASK, dsi->regs + DSI_MODE_CTRL);
 	writel(ctx->clock & ~DSI_LC_HS_TX_EN, dsi->regs + DSI_PHY_LCCON);
 	dsi->command_mode = true;
+	trace_suspend_resume(TPS("mt6572_dsi_panel_prepare"), 0, true);
 	drm_panel_prepare(dsi->panel);
 	dsi->command_mode = false;
 
+	trace_suspend_resume(TPS("mt6572_dsi_display_path"), 0, true);
 	writel(ctx->ovl_rdma, dsi->ovl + OVL_RDMA3_CTRL);
 	writel(ctx->ovl_sources, dsi->ovl + OVL_SRC_CON);
 	writel(ctx->ovl_enable, dsi->ovl + OVL_ENABLE);
@@ -900,6 +910,7 @@ static int mt6572_lk_dsi_resume_display(struct device *dev)
 	if (ret)
 		return dev_err_probe(dev, ret, "Could not lock the display path on resume\n");
 
+	trace_suspend_resume(TPS("mt6572_dsi_first_frame"), 0, true);
 	ret = readl_poll_timeout(dsi->rdma + RDMA_INT_STATUS, status,
 				 status & RDMA_FRAME_START, 10, 100000);
 	if (ret)
@@ -936,10 +947,13 @@ static int mt6572_lk_dsi_resume_early(struct device *dev)
 	struct mt6572_lk_dsi *dsi = dev_get_drvdata(dev);
 	int ret;
 
+	trace_suspend_resume(TPS("mt6572_dsi_flip_lock"), 0, true);
 	mutex_lock(&dsi->flip_lock);
 	ret = mt6572_lk_dsi_resume_display(dev);
-	if (dsi->crtc && !ret && !dsi->scanout_running)
+	if (dsi->crtc && !ret && !dsi->scanout_running) {
+		trace_suspend_resume(TPS("mt6572_dsi_scanout_irq"), 0, true);
 		mt6572_lk_scanout_start(dsi);
+	}
 	mutex_unlock(&dsi->flip_lock);
 	return ret;
 }

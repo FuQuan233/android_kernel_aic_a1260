@@ -10,6 +10,7 @@
 #include <linux/sizes.h>
 #include <linux/smp.h>
 #include <linux/soc/mediatek/mt6580-cpu-pm.h>
+#include <linux/soc/mediatek/mtk-ca7-suspend.h>
 #include <linux/suspend.h>
 #include <linux/timekeeping.h>
 
@@ -106,7 +107,6 @@ void mt6580_suspend_clock_add(u64 stopped_ns)
 static void __iomem *mt6580_cpu_boot;
 static void __iomem *mt6580_cpu_config;
 static void __iomem *mt6580_cpu_wdt;
-u32 mt6580_saved_l2ctlr;
 
 static int mt6580_resume_watchdog_prepare(struct mt6580_cpu0_context *ctx, bool guard)
 {
@@ -232,17 +232,17 @@ static int __cpuidle mt6580_cpu0_enter(struct mt6580_cpu0_context *ctx, unsigned
 		goto cluster_exit;
 	}
 	ctx->boot_before = readl(mt6580_cpu_boot + BOOT_ADDR);
-	ctx->boot_resume = __pa_symbol(mt6580_cpu_resume);
+	ctx->boot_resume = __pa_symbol(mtk_ca7_cpu_resume);
 	ctx->counter_before = __arch_counter_get_cntpct();
 	ctx->timer_ctrl = arch_timer_reg_read_cp15(ARCH_TIMER_PHYS_ACCESS,
 						 ARCH_TIMER_REG_CTRL);
 	asm volatile("mrrc p15, 2, %Q0, %R0, c14" : "=r" (ctx->timer_cval));
 	asm volatile("mrc p15, 1, %0, c9, c0, 2" : "=r" (ctx->l2ctlr));
-	mt6580_saved_l2ctlr = ctx->l2ctlr;
+	mtk_ca7_saved_l2ctlr = ctx->l2ctlr;
 	ctx->cache_config = readl(mt6580_cpu_config);
 	writel((ctx->cache_config & ~BIT(4)) | (mode != 2 ? BIT(4) : 0),
 	       mt6580_cpu_config);
-	mt6580_save_banked(ctx->banked);
+	mtk_ca7_save_banked(ctx->banked);
 	writel(ctx->boot_resume, mt6580_cpu_boot + BOOT_ADDR);
 	dsb(sy);
 	if (idle_task) {
@@ -265,7 +265,7 @@ static int __cpuidle mt6580_cpu0_enter(struct mt6580_cpu0_context *ctx, unsigned
 	       mt6580_cpu_config);
 	ctx->cache_after = readl(mt6580_cpu_config);
 	dsb(sy);
-	mt6580_restore_banked(ctx->banked);
+	mtk_ca7_restore_banked(ctx->banked);
 	arch_timer_reg_write_cp15(ARCH_TIMER_PHYS_ACCESS, ARCH_TIMER_REG_CVAL,
 				 ctx->timer_cval);
 	arch_timer_reg_write_cp15(ARCH_TIMER_PHYS_ACCESS, ARCH_TIMER_REG_CTRL,

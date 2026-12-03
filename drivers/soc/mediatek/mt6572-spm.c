@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * MT6572 system sleep using the MediaTek BSP PCM. Keep the LK display
- * pipeline and memory fabric powered while Linux is suspended.
+ * MT6572 system sleep using the MediaTek BSP PCM. Retain the memory fabric
+ * and optionally power down CPU0 after the secondary CPU is offline.
  */
 #include <linux/clk.h>
 #include <linux/moduleparam.h>
 #include <linux/of_irq.h>
 #include <linux/cpu.h>
+#include <linux/cpu_pm.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -16,12 +17,23 @@
 #include <linux/irqchip/arm-gic.h>
 #include <linux/of_address.h>
 #include <linux/of.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
+#include <linux/soc/mediatek/mtk-ca7-suspend.h>
+#include <linux/spinlock.h>
 #include <linux/suspend.h>
+#include <trace/events/power.h>
 
+#include <asm/arch_timer.h>
+#include <asm/cacheflush.h>
+#include <asm/cp15.h>
+#include <asm/irqflags.h>
+#include <asm/memory.h>
 #include <asm/proc-fns.h>
 #include <asm/smp_plat.h>
+#include <asm/suspend.h>
+#include <asm/system_misc.h>
 
 #include "mt6572-spm-pcm.h"
 
@@ -93,6 +105,30 @@
 #define SPM_WAKE_SOURCES	(BIT(0) | BIT(2) | BIT(5) | BIT(10) | BIT(14))
 #define SPM_WAKE_GPT		BIT(4)
 #define GIC_MAX_BANKS		32
+#define MT6572_PHYS_TIMER_PPI	29
+#define TIMER_TEST_TICKS	256
+#define TIMER_TEST_LOOPS	8192
+
+#define MT6572_SRAMROM		0x10001400
+#define MT6572_MCUSYS		0x10200000
+#define MT6572_WATCHDOG		0x10007000
+#define BOOT_SLV_CFG		0x00
+#define BOOT_SLV_ADDR		0x04
+#define BOOT_SLV_CFG_KEY	0x13800000
+#define BOOT_SLV_CFG_EN		BIT(0)
+#define L2_NO_INVALIDATE	BIT(4)
+
+#define WDT_MODE		0x00
+#define WDT_LENGTH		0x04
+#define WDT_RELOAD		0x08
+#define WDT_MODE_EN		BIT(0)
+#define WDT_MODE_EXRST_EN	BIT(2)
+#define WDT_MODE_IRQ		BIT(3)
+#define WDT_MODE_DUAL		BIT(6)
+#define WDT_MODE_KEY		0x22000000
+#define WDT_LENGTH_KEY		0x8
+#define WDT_RELOAD_KEY		0x1971
+#define WDT_GUARD_SECONDS	25
 
 /* Leave GPT1 (clock event), GPT2 (clock source) and LK's GPT4 alone. */
 #define GPT_IRQ_ENABLE		0x00
@@ -107,10 +143,69 @@
 #define GPT_CLEAR		BIT(1)
 #define GPT_RTC_CLOCK		BIT(4)
 #define GPT_RTC_HZ		32768
+#define GPT_RESUME_TEST_MS	8000
+
+#define TRACE_STAGE		0x00
+#define TRACE_MODE		0x04
+#define TRACE_WAKE		0x08
+#define TRACE_GPT_IRQ		0x0c
+#define TRACE_PM_PROGRESS	0x10
+#define TRACE_DEVICE_VALID	0x14
+#define TRACE_DEVICE_MAGIC	0x5a657200
+#define TRACE_DSI_VALID		0x18
+#define TRACE_DSI_MAGIC		0x5a6572d5
+#define TRACE_TIMER_VALID	0x1c
+#define TRACE_TIMER_MAGIC	0x5a6572c7
+#define TRACE_TIMER_DELTA	0x20
+#define TRACE_TIMER_CTRL	0x24
+#define TRACE_TIMER_ENABLE	0x28
+#define TRACE_TIMER_PENDING	0x2c
+#define TRACE_TIMER_HIGHEST	0x30
+#define TRACE_EARLY_DEVICES	0x40
+#define TRACE_DEVICE_SLOTS	16
+#define TRACE_DEVICE_NAME_LEN	64
+#define TRACE_DSI_STEP		(TRACE_EARLY_DEVICES + TRACE_DEVICE_SLOTS * TRACE_DEVICE_NAME_LEN)
+#define TRACE_SIZE		(TRACE_DSI_STEP + TRACE_DEVICE_NAME_LEN)
+
+enum mt6572_resume_phase {
+	MT6572_RESUME_SYSCORE,
+	MT6572_RESUME_CPU,
+	MT6572_RESUME_NOIRQ,
+	MT6572_RESUME_EARLY,
+	MT6572_RESUME_DEVICES,
+	MT6572_RESUME_COMPLETE,
+	MT6572_RESUME_CONSOLE,
+	MT6572_RESUME_EXIT,
+};
+
+#define TRACE_EARLY_STARTED	(2 * MT6572_RESUME_EARLY + 1)
+
+static const char * const mt6572_resume_phases[] = {
+	[MT6572_RESUME_SYSCORE] = "syscore_resume",
+	[MT6572_RESUME_CPU] = "CPU_ON",
+	[MT6572_RESUME_NOIRQ] = "dpm_resume_noirq",
+	[MT6572_RESUME_EARLY] = "dpm_resume_early",
+	[MT6572_RESUME_DEVICES] = "dpm_resume",
+	[MT6572_RESUME_COMPLETE] = "dpm_complete",
+	[MT6572_RESUME_CONSOLE] = "console_resume_all",
+	[MT6572_RESUME_EXIT] = "suspend_enter",
+};
 
 static unsigned int gpt_timeout_ms;
 module_param(gpt_timeout_ms, uint, 0644);
 MODULE_PARM_DESC(gpt_timeout_ms, "Optional wake guard in milliseconds (0 or 100-120000)");
+
+enum mt6572_cpu0_mode {
+	MT6572_CPU0_RETENTION,
+	MT6572_CPU0_TEST,
+	MT6572_CPU0_POWER_DOWN,
+	MT6572_CPU0_TEST_RESUME,
+};
+
+static unsigned int cpu0_mode = U32_MAX;
+module_param(cpu0_mode, uint, 0600);
+MODULE_PARM_DESC(cpu0_mode,
+		 "CPU0 in deep suspend: 0 retain, 1 guarded power-down, 2 power down, 3 test resume");
 
 static const u16 pcm_vectors[] = {
 	0x340, 0x344, 0x348, 0x34c, 0x3d0, 0x3d4, 0x3d8, 0x3dc,
@@ -136,7 +231,17 @@ static const u16 saved_regs[] = {
 struct mt6572_spm {
 	void __iomem *base;
 	void __iomem *gic_dist;
+	void __iomem *gic_cpu;
 	void __iomem *gpt;
+	void __iomem *sramrom;
+	void __iomem *mcusys;
+	void __iomem *wdt;
+	void __iomem *trace;
+	bool trace_resume_active;
+	bool wdt_guard_active;
+	u32 wdt_saved_mode, wdt_saved_length;
+	raw_spinlock_t trace_lock;
+	const struct device *trace_devices[TRACE_DEVICE_SLOTS];
 	unsigned int nr_gic_banks;
 	unsigned int spm_hwirq;
 	unsigned int eint_hwirq;
@@ -146,6 +251,108 @@ struct mt6572_spm {
 };
 
 static struct mt6572_spm *system_spm;
+u32 mt6572_suspend_trace_phys;
+
+static void mt6572_trace_stage(void __iomem *trace, u32 stage)
+{
+	if (trace) {
+		writel(stage, trace + TRACE_STAGE);
+		dsb(sy);
+	}
+}
+
+static void mt6572_trace_begin(void __iomem *trace, unsigned int mode)
+{
+	if (!trace)
+		return;
+
+	writel(mode, trace + TRACE_MODE);
+	writel(0, trace + TRACE_WAKE);
+	writel(0, trace + TRACE_GPT_IRQ);
+	writel(0, trace + TRACE_PM_PROGRESS);
+	writel(0, trace + TRACE_DSI_VALID);
+	writel(0, trace + TRACE_TIMER_VALID);
+	memset_io(trace + TRACE_EARLY_DEVICES, 0, TRACE_SIZE - TRACE_EARLY_DEVICES);
+	writel(TRACE_DEVICE_MAGIC, trace + TRACE_DEVICE_VALID);
+	mt6572_trace_stage(trace, MT6572_TRACE_PREPARE);
+}
+
+static void mt6572_trace_pm_resume(void *data, const char *action, int val, bool start)
+{
+	struct mt6572_spm *spm = data;
+	char name[TRACE_DEVICE_NAME_LEN];
+	unsigned int phase;
+
+	if (!READ_ONCE(spm->trace_resume_active))
+		return;
+	if (start && !strncmp(action, "mt6572_dsi_", 11)) {
+		strscpy_pad(name, action);
+		memcpy_toio(spm->trace + TRACE_DSI_STEP, name, sizeof(name));
+		writel(TRACE_DSI_MAGIC, spm->trace + TRACE_DSI_VALID);
+		dsb(sy);
+		return;
+	}
+
+	for (phase = 0; phase < ARRAY_SIZE(mt6572_resume_phases); phase++) {
+		if (strcmp(action, mt6572_resume_phases[phase]))
+			continue;
+		writel(2 * phase + (start ? 1 : 2), spm->trace + TRACE_PM_PROGRESS);
+		dsb(sy);
+		if (!start && phase == MT6572_RESUME_EXIT)
+			WRITE_ONCE(spm->trace_resume_active, false);
+		return;
+	}
+}
+
+static void __iomem *mt6572_trace_device_name(struct mt6572_spm *spm, unsigned int slot)
+{
+	return spm->trace + TRACE_EARLY_DEVICES + slot * TRACE_DEVICE_NAME_LEN;
+}
+
+static void mt6572_trace_device_start(void *data, struct device *dev, const char *ops, int event)
+{
+	struct mt6572_spm *spm = data;
+	char name[TRACE_DEVICE_NAME_LEN];
+	unsigned long flags;
+	unsigned int slot;
+
+	if (!READ_ONCE(spm->trace_resume_active) || event != PM_EVENT_RESUME || !ops ||
+	    strncmp(ops, "early ", 6))
+		return;
+
+	strscpy_pad(name, dev_name(dev));
+	raw_spin_lock_irqsave(&spm->trace_lock, flags);
+	for (slot = 0; slot < TRACE_DEVICE_SLOTS; slot++) {
+		if (spm->trace_devices[slot])
+			continue;
+		spm->trace_devices[slot] = dev;
+		memcpy_toio(mt6572_trace_device_name(spm, slot), name, sizeof(name));
+		dsb(sy);
+		break;
+	}
+	raw_spin_unlock_irqrestore(&spm->trace_lock, flags);
+}
+
+static void mt6572_trace_device_end(void *data, struct device *dev, int error)
+{
+	struct mt6572_spm *spm = data;
+	unsigned long flags;
+	unsigned int slot;
+
+	if (!READ_ONCE(spm->trace_resume_active))
+		return;
+
+	raw_spin_lock_irqsave(&spm->trace_lock, flags);
+	for (slot = 0; slot < TRACE_DEVICE_SLOTS; slot++) {
+		if (spm->trace_devices[slot] != dev)
+			continue;
+		writeb(0, mt6572_trace_device_name(spm, slot));
+		dsb(sy);
+		spm->trace_devices[slot] = NULL;
+		break;
+	}
+	raw_spin_unlock_irqrestore(&spm->trace_lock, flags);
+}
 
 static int mt6572_pcm_reset(void __iomem *base)
 {
@@ -164,7 +371,7 @@ static void mt6572_pcm_seed(void __iomem *base, unsigned int reg, u32 sync)
 	writel(0, base + SPM_PCM_PWR_IO_EN);
 }
 
-static int mt6572_pcm_prepare(struct mt6572_spm *spm, bool gpt_guard)
+static int mt6572_pcm_prepare(struct mt6572_spm *spm, bool gpt_guard, bool cpu0_pdn)
 {
 	void __iomem *base = spm->base;
 	u32 val;
@@ -200,11 +407,15 @@ static int mt6572_pcm_prepare(struct mt6572_spm *spm, bool gpt_guard)
 	for (i = 0; i < ARRAY_SIZE(pcm_vectors); i++)
 		writel(suspend_vectors[i], base + pcm_vectors[i]);
 
-	/* Retain CPU0 and infrastructure power while exercising clock sleep. */
+	/* Keep INFRA and DDR PHY powered in both CPU0 modes. */
 	val = readl(base + SPM_CLK_CON);
-	val |= CLK_DISABLE_DORM_PWR | CLK_DISABLE_INFRA_PWR |
+	val |= CLK_DISABLE_INFRA_PWR |
 		CLK_LOCK_INFRA_DCM | CLK_SRCLKENA_MASK | CLK_CXO32K_REMOVE_MD |
 		CLK_SETTLE_FROM_MD;
+	if (cpu0_pdn)
+		val &= ~CLK_DISABLE_DORM_PWR;
+	else
+		val |= CLK_DISABLE_DORM_PWR;
 	writel(val, base + SPM_CLK_CON);
 	writel(CLK_SETTLE_TICKS, base + SPM_CLK_SETTLE);
 	writel(0, base + SPM_PCM_SRC_REQ);
@@ -268,6 +479,87 @@ static void mt6572_spm_restore_gic(struct mt6572_spm *spm, const u32 *saved)
 	readl(dist + GIC_DIST_CTRL);
 }
 
+struct mt6572_gic_state {
+	u32 dist_ctrl, cpu_ctrl, primask, binpoint, alias_binpoint, group;
+	u32 private_prio[8];
+};
+
+static void mt6572_gic_save_context(struct mt6572_spm *spm, struct mt6572_gic_state *ctx)
+{
+	unsigned int i;
+
+	ctx->dist_ctrl = readl_relaxed(spm->gic_dist + GIC_DIST_CTRL);
+	ctx->cpu_ctrl = readl_relaxed(spm->gic_cpu + GIC_CPU_CTRL);
+	ctx->primask = readl_relaxed(spm->gic_cpu + GIC_CPU_PRIMASK);
+	ctx->binpoint = readl_relaxed(spm->gic_cpu + GIC_CPU_BINPOINT);
+	ctx->alias_binpoint = readl_relaxed(spm->gic_cpu + GIC_CPU_ALIAS_BINPOINT);
+	ctx->group = readl_relaxed(spm->gic_dist + GIC_DIST_IGROUP);
+	for (i = 0; i < ARRAY_SIZE(ctx->private_prio); i++)
+		ctx->private_prio[i] = readl_relaxed(spm->gic_dist + GIC_DIST_PRI + 4 * i);
+}
+
+static void mt6572_gic_restore_context(struct mt6572_spm *spm, const struct mt6572_gic_state *ctx)
+{
+	unsigned int i;
+
+	/* Restore the firmware's routing and priority policy after the GIC notifier. */
+	writel_relaxed(0, spm->gic_cpu + GIC_CPU_CTRL);
+	if (ctx->group != readl_relaxed(spm->gic_dist + GIC_DIST_IGROUP))
+		writel_relaxed(ctx->group, spm->gic_dist + GIC_DIST_IGROUP);
+	for (i = 0; i < ARRAY_SIZE(ctx->private_prio); i++)
+		writel_relaxed(ctx->private_prio[i], spm->gic_dist + GIC_DIST_PRI + 4 * i);
+	writel_relaxed(ctx->primask, spm->gic_cpu + GIC_CPU_PRIMASK);
+	writel_relaxed(ctx->alias_binpoint, spm->gic_cpu + GIC_CPU_ALIAS_BINPOINT);
+	writel_relaxed(ctx->binpoint, spm->gic_cpu + GIC_CPU_BINPOINT);
+	writel_relaxed(ctx->dist_ctrl, spm->gic_dist + GIC_DIST_CTRL);
+	writel(ctx->cpu_ctrl, spm->gic_cpu + GIC_CPU_CTRL);
+	dsb(sy);
+}
+
+static void mt6572_test_resume_timer(struct mt6572_spm *spm)
+{
+	const u32 ppi = BIT(MT6572_PHYS_TIMER_PPI);
+	u32 ctrl, test_ctrl, active, enable, pending = 0, highest, i;
+	u64 before, saved_cval;
+	int ret;
+
+	enable = readl(spm->gic_dist + GIC_DIST_ENABLE_SET);
+	active = readl(spm->gic_dist + GIC_DIST_ACTIVE_SET);
+	ctrl = arch_timer_reg_read_cp15(ARCH_TIMER_PHYS_ACCESS, ARCH_TIMER_REG_CTRL);
+	asm volatile("mrrc p15, 2, %Q0, %R0, c14" : "=r" (saved_cval));
+	/* IRQs remain masked at the CPU. Observe the pending PPI without acknowledging it. */
+	arch_timer_reg_write_cp15(ARCH_TIMER_PHYS_ACCESS, ARCH_TIMER_REG_CTRL, 0);
+	before = __arch_counter_get_cntpct();
+	arch_timer_reg_write_cp15(ARCH_TIMER_PHYS_ACCESS, ARCH_TIMER_REG_CVAL,
+				 before + TIMER_TEST_TICKS);
+	arch_timer_reg_write_cp15(ARCH_TIMER_PHYS_ACCESS, ARCH_TIMER_REG_CTRL,
+				 ARCH_TIMER_CTRL_ENABLE);
+	for (i = 0; i < TIMER_TEST_LOOPS; i++) {
+		pending = readl_relaxed(spm->gic_dist + GIC_DIST_PENDING_SET);
+		if (pending & ppi)
+			break;
+		cpu_relax();
+	}
+	highest = readl(spm->gic_cpu + GIC_CPU_HIGHPRI) & GICC_IAR_INT_ID_MASK;
+	test_ctrl = arch_timer_reg_read_cp15(ARCH_TIMER_PHYS_ACCESS, ARCH_TIMER_REG_CTRL);
+	ret = (enable & ppi) && !(active & ppi) && (pending & ppi) &&
+		(test_ctrl & ARCH_TIMER_CTRL_IT_STAT) ? 0 : -EIO;
+	if (spm->trace) {
+		writel(lower_32_bits(__arch_counter_get_cntpct() - before),
+		       spm->trace + TRACE_TIMER_DELTA);
+		writel(test_ctrl, spm->trace + TRACE_TIMER_CTRL);
+		writel(enable, spm->trace + TRACE_TIMER_ENABLE);
+		writel(pending, spm->trace + TRACE_TIMER_PENDING);
+		writel(highest, spm->trace + TRACE_TIMER_HIGHEST);
+		writel(TRACE_TIMER_MAGIC, spm->trace + TRACE_TIMER_VALID);
+	}
+	arch_timer_reg_write_cp15(ARCH_TIMER_PHYS_ACCESS, ARCH_TIMER_REG_CTRL, 0);
+	arch_timer_reg_write_cp15(ARCH_TIMER_PHYS_ACCESS, ARCH_TIMER_REG_CVAL, saved_cval);
+	arch_timer_reg_write_cp15(ARCH_TIMER_PHYS_ACCESS, ARCH_TIMER_REG_CTRL, ctrl & 3);
+	dev_info(spm->dev, "CPU0 resume timer: enable=%#x active=%#x pending=%#x highest=%u ret=%d\n",
+		 enable, active, pending, highest, ret);
+}
+
 static bool mt6572_spm_eint_pending(struct mt6572_spm *spm)
 {
 	unsigned int hwirq = spm->eint_hwirq;
@@ -313,6 +605,142 @@ static void mt6572_gpt_disarm(void __iomem *gpt, const struct mt6572_gpt_state *
 	readl(gpt + GPT_IRQ_STATUS);
 }
 
+static void mt6572_pcm_idle(void __iomem *base)
+{
+	writel(PCM_POWER_IO, base + SPM_PCM_PWR_IO_EN);
+	writel(PCM_KEY | PCM_IM_SLEEP_DVS | PCM_KICK, base + SPM_PCM_CON0);
+	writel(PCM_KEY | PCM_IM_SLEEP_DVS, base + SPM_PCM_CON0);
+	cpu_do_idle();
+}
+
+struct mt6572_cpu0_finisher {
+	struct mt6572_spm *spm;
+	void __iomem *trace;
+	bool test_resume;
+};
+
+static int mt6572_cpu0_finish(unsigned long arg)
+{
+	struct mt6572_cpu0_finisher *finish = (void *)arg;
+	struct mt6572_spm *spm = finish->spm;
+	void __iomem *base = spm->base;
+	u32 sctlr = get_cr(), actlr, status, wake;
+	int ret;
+
+	if (finish->test_resume) {
+		mt6572_trace_stage(finish->trace, MT6572_TRACE_WFI);
+		mt6572_pcm_idle(base);
+		mt6572_trace_stage(finish->trace, MT6572_TRACE_WFI_RETURN);
+		ret = readl_poll_timeout_atomic(base + SPM_ISR_STATUS, status,
+						status & PCM_RETURN, 1, 2000);
+		wake = readl(base + SPM_PCM_R12);
+		if (finish->trace) {
+			writel(wake, finish->trace + TRACE_WAKE);
+			writel(readl(spm->gpt + GPT_IRQ_STATUS), finish->trace + TRACE_GPT_IRQ);
+		}
+		status = readl(base + SPM_PCM_EVENT_STA);
+		if (ret || !(wake & SPM_WAKE_GPT) || !(status & PCM_EVENT_SLEEP) ||
+		    (status & PCM_EVENT_ABORT))
+			return 1;
+
+		soft_restart(__pa_symbol(mt6572_cpu0_resume));
+		return -EIO;
+	}
+
+	asm volatile("mrc p15, 0, %0, c1, c0, 1" : "=r" (actlr) : : "memory");
+	v7_exit_coherency_flush(all);
+	mt6572_trace_stage(finish->trace, MT6572_TRACE_WFI);
+	mt6572_pcm_idle(base);
+
+	/* A pending interrupt may return from WFI without a power cycle. */
+	set_auxcr(actlr);
+	dsb(sy);
+	set_cr(sctlr);
+	mt6572_trace_stage(finish->trace, MT6572_TRACE_WFI_RETURN);
+	return 1;
+}
+
+static int mt6572_cpu0_suspend(struct mt6572_spm *spm, bool test, bool test_resume,
+			       bool gpt_guard, u32 *gic_saved, bool *gic_masked, bool *resumed)
+{
+	struct mt6572_cpu0_finisher finish = {
+		.spm = spm,
+		.trace = test ? spm->trace : NULL,
+		.test_resume = test_resume,
+	};
+	struct mt6572_gic_state gic_ctx;
+	u32 banked[MTK_CA7_BANKED_REGS];
+	u32 boot_cfg, boot_addr, cache_cfg, wdt_mode, timer_ctrl;
+	unsigned long flags = arch_local_save_flags();
+	u64 timer_cval;
+	int ret;
+
+	if (!spm->sramrom || !spm->mcusys || !spm->wdt || !spm->gic_cpu)
+		return -ENODEV;
+
+	/* The watchdog driver has already run its suspend callback. */
+	wdt_mode = readl(spm->wdt + WDT_MODE);
+	if (wdt_mode & WDT_MODE_EN)
+		return -EBUSY;
+
+	local_fiq_disable();
+	mt6572_gic_save_context(spm, &gic_ctx);
+	ret = cpu_pm_enter();
+	if (ret)
+		goto restore_fiq;
+	ret = cpu_cluster_pm_enter();
+	if (ret)
+		goto exit_cpu_pm;
+	/* CPU_PM must save the enabled timer PPI, before the PCM wake mask. */
+	mt6572_spm_mask_gic(spm, gic_saved, gpt_guard);
+	*gic_masked = true;
+
+	boot_cfg = readl(spm->sramrom + BOOT_SLV_CFG);
+	boot_addr = readl(spm->sramrom + BOOT_SLV_ADDR);
+	cache_cfg = readl(spm->mcusys);
+	timer_ctrl = arch_timer_reg_read_cp15(ARCH_TIMER_PHYS_ACCESS, ARCH_TIMER_REG_CTRL);
+	asm volatile("mrrc p15, 2, %Q0, %R0, c14" : "=r" (timer_cval));
+	arch_timer_reg_write_cp15(ARCH_TIMER_PHYS_ACCESS, ARCH_TIMER_REG_CTRL, 0);
+	asm volatile("mrc p15, 1, %0, c9, c0, 2" : "=r" (mtk_ca7_saved_l2ctlr));
+	mtk_ca7_save_banked(banked);
+
+	/* Use the BSP SRAMROM entry and allow L2 invalidation on reset. */
+	writel(cache_cfg & ~L2_NO_INVALIDATE, spm->mcusys);
+	writel(BOOT_SLV_CFG_KEY | boot_cfg | BOOT_SLV_CFG_EN, spm->sramrom + BOOT_SLV_CFG);
+	writel(test ? __pa_symbol(mt6572_cpu0_resume) : __pa_symbol(mtk_ca7_cpu_resume),
+	       spm->sramrom + BOOT_SLV_ADDR);
+	if (test) {
+		spm->wdt_saved_mode = wdt_mode;
+		spm->wdt_saved_length = readl(spm->wdt + WDT_LENGTH);
+		writel((WDT_GUARD_SECONDS << 11) | WDT_LENGTH_KEY, spm->wdt + WDT_LENGTH);
+		writel(WDT_MODE_KEY | (wdt_mode & ~(WDT_MODE_IRQ | WDT_MODE_DUAL)) |
+		       WDT_MODE_EXRST_EN | WDT_MODE_EN,
+		       spm->wdt + WDT_MODE);
+		writel(WDT_RELOAD_KEY, spm->wdt + WDT_RELOAD);
+		spm->wdt_guard_active = true;
+	}
+	mt6572_trace_stage(finish.trace, MT6572_TRACE_CONTEXT);
+	dsb(sy);
+	ret = cpu_suspend((unsigned long)&finish, mt6572_cpu0_finish);
+	*resumed = !ret;
+
+	writel(boot_addr, spm->sramrom + BOOT_SLV_ADDR);
+	writel(BOOT_SLV_CFG_KEY | boot_cfg, spm->sramrom + BOOT_SLV_CFG);
+	writel(cache_cfg, spm->mcusys);
+	dsb(sy);
+	mtk_ca7_restore_banked(banked);
+	arch_timer_reg_write_cp15(ARCH_TIMER_PHYS_ACCESS, ARCH_TIMER_REG_CVAL, timer_cval);
+	arch_timer_reg_write_cp15(ARCH_TIMER_PHYS_ACCESS, ARCH_TIMER_REG_CTRL, timer_ctrl & 3);
+	cpu_cluster_pm_exit();
+exit_cpu_pm:
+	cpu_pm_exit();
+	mt6572_gic_restore_context(spm, &gic_ctx);
+restore_fiq:
+	if (!(flags & PSR_F_BIT))
+		local_fiq_enable();
+	return ret < 0 ? ret : 0;
+}
+
 static int mt6572_spm_enter(suspend_state_t state)
 {
 	struct mt6572_spm *spm = system_spm;
@@ -323,7 +751,19 @@ static int mt6572_spm_enter(suspend_state_t state)
 	struct mt6572_gpt_state gpt_saved;
 	u32 gpt_irq = 0, gpt_count = 0;
 	u32 wake = 0, raw = 0, event = 0, ticks = 0, status, pc = 0, fsm = 0;
+	unsigned int mode = READ_ONCE(cpu0_mode);
+	bool test_resume = mode == MT6572_CPU0_TEST_RESUME;
+	bool test = test_resume || mode == MT6572_CPU0_TEST;
+	bool cpu0_pdn = mode == MT6572_CPU0_TEST || mode == MT6572_CPU0_POWER_DOWN;
+	bool cpu0_resumed = false;
+	bool gic_masked = false;
+	void __iomem *trace = test ? spm->trace : NULL;
+	const char *resume_status = "retention";
 	int i, ret, reset_ret;
+
+	mt6572_trace_begin(trace, mode);
+	if (test_resume && !guard_ms)
+		guard_ms = GPT_RESUME_TEST_MS;
 
 	if (state != PM_SUSPEND_MEM || num_online_cpus() != 1 ||
 	    cpu_logical_map(smp_processor_id()))
@@ -345,8 +785,8 @@ static int mt6572_spm_enter(suspend_state_t state)
 		vectors[i] = readl(base + pcm_vectors[i]);
 
 	writel(PCM_KEY | BIT(0), base + SPM_POWERON_CONFIG);
-	dev_info(spm->dev, "PCM prepare: power=%#x\n", status);
-	ret = mt6572_pcm_prepare(spm, guard_ms != 0);
+	dev_info(spm->dev, "PCM prepare: power=%#x cpu0_mode=%u\n", status, mode);
+	ret = mt6572_pcm_prepare(spm, guard_ms != 0, cpu0_pdn);
 	if (ret)
 		goto restore;
 	if (pm_wakeup_pending() || mt6572_spm_eint_pending(spm)) {
@@ -360,11 +800,19 @@ static int mt6572_spm_enter(suspend_state_t state)
 			goto restore;
 	}
 
-	mt6572_spm_mask_gic(spm, gic_saved, guard_ms != 0);
-	writel(PCM_POWER_IO, base + SPM_PCM_PWR_IO_EN);
-	writel(PCM_KEY | PCM_IM_SLEEP_DVS | PCM_KICK, base + SPM_PCM_CON0);
-	writel(PCM_KEY | PCM_IM_SLEEP_DVS, base + SPM_PCM_CON0);
-	cpu_do_idle();
+	if (cpu0_pdn || test_resume) {
+		if (test)
+			WRITE_ONCE(cpu0_mode, MT6572_CPU0_RETENTION);
+		ret = mt6572_cpu0_suspend(spm, test, test_resume, guard_ms != 0,
+					 gic_saved, &gic_masked, &cpu0_resumed);
+	} else {
+		mt6572_spm_mask_gic(spm, gic_saved, guard_ms != 0);
+		gic_masked = true;
+		mt6572_pcm_idle(base);
+	}
+	if (ret)
+		goto restore_gic;
+
 	if (guard_ms) {
 		gpt_count = readl(spm->gpt + GPT3_COUNT);
 		gpt_irq = readl(spm->gpt + GPT_IRQ_STATUS);
@@ -383,9 +831,11 @@ static int mt6572_spm_enter(suspend_state_t state)
 	ticks = readl(base + SPM_PCM_TIMER_OUT);
 	pc = readl(base + SPM_PCM_PC);
 	fsm = readl(base + SPM_PCM_FSM);
+restore_gic:
 	if (guard_ms)
 		mt6572_gpt_disarm(spm->gpt, &gpt_saved);
-	mt6572_spm_restore_gic(spm, gic_saved);
+	if (gic_masked)
+		mt6572_spm_restore_gic(spm, gic_saved);
 	if (!ret && ((event & PCM_EVENT_ABORT) || !(event & PCM_EVENT_SLEEP)))
 		ret = -EAGAIN;
 
@@ -404,15 +854,48 @@ restore:
 			val = (val & GENMASK(15, 0)) | PCM_KEY;
 		writel(val, base + saved_regs[i]);
 	}
+	if (test && cpu0_resumed && !ret && !reset_ret)
+		mt6572_test_resume_timer(spm);
+	if (test_resume)
+		resume_status = cpu0_resumed ? "CPU0 software resume" :
+					      "CPU0 software resume failed";
+	else if (cpu0_pdn)
+		resume_status = cpu0_resumed ? "CPU0 restored after power-down" :
+					      "CPU0 power-down not entered";
 	dev_info(spm->dev,
-		 "PCM retention: wake=%#x raw=%#x event=%#x ticks=%u GPT IRQ=%#x count=%u pc=%#x fsm=%#x ret=%d reset=%d\n",
+		 "PCM %s: wake=%#x raw=%#x event=%#x ticks=%u GPT IRQ=%#x count=%u pc=%#x fsm=%#x ret=%d reset=%d\n",
+		 resume_status,
 		 wake, raw, event, ticks, gpt_irq, gpt_count, pc, fsm, ret, reset_ret);
+	if (trace) {
+		if (!ret && !reset_ret && cpu0_resumed) {
+			writel(wake, trace + TRACE_WAKE);
+			writel(gpt_irq, trace + TRACE_GPT_IRQ);
+			mt6572_trace_stage(trace, MT6572_TRACE_RESTORED);
+			WRITE_ONCE(spm->trace_resume_active, true);
+		}
+		dev_info(spm->dev, "CPU0 suspend trace: mode=%u stage=%#x wake=%#x GPT IRQ=%#x\n",
+			 mode, readl(trace + TRACE_STAGE), readl(trace + TRACE_WAKE),
+			 readl(trace + TRACE_GPT_IRQ));
+	}
 	return ret ?: reset_ret;
+}
+
+static void mt6572_spm_finish(void)
+{
+	struct mt6572_spm *spm = system_spm;
+
+	if (!spm->wdt_guard_active)
+		return;
+	/* Protect early device resume, then return the watchdog to its driver. */
+	writel(WDT_MODE_KEY | spm->wdt_saved_mode, spm->wdt + WDT_MODE);
+	writel(spm->wdt_saved_length | WDT_LENGTH_KEY, spm->wdt + WDT_LENGTH);
+	spm->wdt_guard_active = false;
 }
 
 static const struct platform_suspend_ops mt6572_spm_ops = {
 	.valid = suspend_valid_only_mem,
 	.enter = mt6572_spm_enter,
+	.finish = mt6572_spm_finish,
 };
 
 static irqreturn_t mt6572_spm_irq(int irq, void *data)
@@ -437,7 +920,7 @@ static int mt6572_spm_gic_hwirq(struct device_node *node, int irq)
 static int mt6572_spm_init_gic(struct mt6572_spm *spm, int irq, int eint, int gpt)
 {
 	struct device_node *node;
-	struct resource res;
+	struct resource res, cpu_res;
 	int spm_hwirq, eint_hwirq, gpt_hwirq, ret;
 
 	node = of_parse_phandle(spm->dev->of_node, "mediatek,gic", 0);
@@ -448,6 +931,8 @@ static int mt6572_spm_init_gic(struct mt6572_spm *spm, int irq, int eint, int gp
 	eint_hwirq = mt6572_spm_gic_hwirq(node, eint);
 	gpt_hwirq = mt6572_spm_gic_hwirq(node, gpt);
 	ret = of_address_to_resource(node, 0, &res);
+	if (!of_address_to_resource(node, 1, &cpu_res))
+		spm->gic_cpu = devm_ioremap(spm->dev, cpu_res.start, resource_size(&cpu_res));
 	of_node_put(node);
 	if (ret)
 		return ret;
@@ -464,6 +949,77 @@ static int mt6572_spm_init_gic(struct mt6572_spm *spm, int irq, int eint, int gp
 	spm->eint_hwirq = eint_hwirq;
 	spm->gpt_hwirq = gpt_hwirq;
 	return 0;
+}
+
+static void mt6572_spm_init_trace(struct mt6572_spm *spm)
+{
+	struct device *dev = spm->dev;
+	struct resource res;
+	char name[TRACE_DEVICE_NAME_LEN];
+	unsigned int slot;
+	u32 stage, progress;
+	int ret;
+
+	if (of_reserved_mem_region_to_resource(dev->of_node, 0, &res))
+		return;
+	if (resource_size(&res) < TRACE_SIZE || upper_32_bits(res.start))
+		return;
+
+	spm->trace = devm_ioremap(dev, res.start, TRACE_SIZE);
+	if (!spm->trace)
+		return;
+
+	mt6572_suspend_trace_phys = lower_32_bits(res.start);
+	sync_cache_w(&mt6572_suspend_trace_phys);
+	stage = readl(spm->trace + TRACE_STAGE);
+	if (stage >= MT6572_TRACE_PREPARE && stage <= MT6572_TRACE_RESTORED)
+		dev_info(dev, "previous CPU0 suspend trace: mode=%u stage=%#x wake=%#x GPT IRQ=%#x\n",
+			 readl(spm->trace + TRACE_MODE), stage, readl(spm->trace + TRACE_WAKE),
+			 readl(spm->trace + TRACE_GPT_IRQ));
+	progress = readl(spm->trace + TRACE_PM_PROGRESS);
+	if (stage == MT6572_TRACE_RESTORED && progress &&
+	    progress <= 2 * ARRAY_SIZE(mt6572_resume_phases))
+		dev_info(dev, "previous CPU0 PM resume: %s %s\n",
+			 mt6572_resume_phases[(progress - 1) / 2],
+			 progress & 1 ? "started" : "finished");
+	if (stage == MT6572_TRACE_RESTORED && progress == TRACE_EARLY_STARTED &&
+	    readl(spm->trace + TRACE_DEVICE_VALID) == TRACE_DEVICE_MAGIC)
+		for (slot = 0; slot < TRACE_DEVICE_SLOTS; slot++) {
+			memcpy_fromio(name, mt6572_trace_device_name(spm, slot), sizeof(name));
+			name[sizeof(name) - 1] = '\0';
+			if (name[0])
+				dev_info(dev, "previous CPU0 PM callback pending: %s\n", name);
+		}
+	if (stage == MT6572_TRACE_RESTORED &&
+	    readl(spm->trace + TRACE_DSI_VALID) == TRACE_DSI_MAGIC) {
+		memcpy_fromio(name, spm->trace + TRACE_DSI_STEP, sizeof(name));
+		name[sizeof(name) - 1] = '\0';
+		dev_info(dev, "previous CPU0 DSI resume: %s\n", name);
+	}
+	if (readl(spm->trace + TRACE_TIMER_VALID) == TRACE_TIMER_MAGIC)
+		dev_info(dev, "previous CPU0 timer: count=%u control=%#x enable=%#x pending=%#x highest=%u\n",
+			 readl(spm->trace + TRACE_TIMER_DELTA),
+			 readl(spm->trace + TRACE_TIMER_CTRL),
+			 readl(spm->trace + TRACE_TIMER_ENABLE),
+			 readl(spm->trace + TRACE_TIMER_PENDING),
+			 readl(spm->trace + TRACE_TIMER_HIGHEST));
+
+	raw_spin_lock_init(&spm->trace_lock);
+	ret = register_trace_suspend_resume(mt6572_trace_pm_resume, spm);
+	if (ret) {
+		dev_warn(dev, "failed to register CPU0 PM resume trace: %d\n", ret);
+		return;
+	}
+	ret = register_trace_device_pm_callback_start(mt6572_trace_device_start, spm);
+	if (ret) {
+		dev_warn(dev, "failed to register CPU0 device PM trace: %d\n", ret);
+		return;
+	}
+	ret = register_trace_device_pm_callback_end(mt6572_trace_device_end, spm);
+	if (ret) {
+		unregister_trace_device_pm_callback_start(mt6572_trace_device_start, spm);
+		dev_warn(dev, "failed to register CPU0 device PM completion trace: %d\n", ret);
+	}
 }
 
 static int mt6572_spm_probe(struct platform_device *pdev)
@@ -493,6 +1049,9 @@ static int mt6572_spm_probe(struct platform_device *pdev)
 	if (!spm->base)
 		return -ENOMEM;
 	spm->dev = dev;
+	spm->sramrom = devm_ioremap(dev, MT6572_SRAMROM, 8);
+	spm->mcusys = devm_ioremap(dev, MT6572_MCUSYS, 4);
+	spm->wdt = devm_ioremap(dev, MT6572_WATCHDOG, 12);
 
 	clk = devm_clk_get_enabled(dev, "spm");
 	if (IS_ERR(clk))
@@ -541,6 +1100,13 @@ static int mt6572_spm_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	mt6572_spm_init_trace(spm);
+	if (cpu0_mode == U32_MAX) {
+		cpu0_mode = MT6572_CPU0_RETENTION;
+		if (of_property_read_bool(dev->of_node, "mediatek,cpu0-power-down") &&
+		    spm->sramrom && spm->mcusys && spm->wdt && spm->gic_cpu)
+			cpu0_mode = MT6572_CPU0_POWER_DOWN;
+	}
 	system_spm = spm;
 	suspend_set_ops(&mt6572_spm_ops);
 	dev_info(dev, "system suspend with pcm_suspend_v26-42\n");

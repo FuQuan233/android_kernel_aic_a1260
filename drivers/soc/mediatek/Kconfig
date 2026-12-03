@@ -68,11 +68,12 @@ config MTK_MT6580_PMIC_WRAP
 config MTK_MT6572_SPM
 	bool "MT6572 SPM system suspend support"
 	depends on ARM && MACH_MT6572 && SUSPEND && MTK_SCPSYS=y
+	depends on CPU_PM && ARM_CPU_SUSPEND
 	help
 	  Use the MediaTek PCM sequencer for suspend-to-RAM on MT6572.
 	  The sequencer switches the AP clocks during suspend and handles
-	  PMIC and connectivity wake events. CPU0, the memory fabric and
-	  the display power state are retained.
+	  PMIC and connectivity wake events. It can retain CPU0 or power it
+	  down and resume through the SRAMROM boot vector.
 
 config MTK_MT6580_SPM
 	bool "MT6580 SPM system suspend support"
