@@ -414,6 +414,7 @@
 		clock-names = "spm", "memslp-dlyer";
 		mediatek,gic = <&gic>;
 		mediatek,wakeup-timer = <&timer>;
+		mediatek,pmic-wrap = <&pwrap>;
 		mediatek,cpu0-power-down;
 		memory-region = <&cpu0_trace>;
 		interrupts = <GIC_SPI 72 IRQ_TYPE_LEVEL_LOW>,

@@ -4,6 +4,7 @@
  * and optionally power down CPU0 after the secondary CPU is offline.
  */
 #include <linux/clk.h>
+#include <linux/bitfield.h>
 #include <linux/moduleparam.h>
 #include <linux/of_irq.h>
 #include <linux/cpu.h>
@@ -15,11 +16,14 @@
 #include <linux/irq.h>
 #include <linux/irqdomain.h>
 #include <linux/irqchip/arm-gic.h>
+#include <linux/mfd/mt6323/registers.h>
 #include <linux/of_address.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
+#include <linux/regmap.h>
 #include <linux/soc/mediatek/mtk-ca7-suspend.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
@@ -130,6 +134,19 @@
 #define WDT_RELOAD_KEY		0x1971
 #define WDT_GUARD_SECONDS	25
 
+#define BUCK_VOSEL		GENMASK(6, 0)
+#define BUCK_HW_VOSEL		BIT(1)
+#define BUCK_SLEEP_SOURCE	GENMASK(5, 4)
+#define BUCK_FALL_RATE		GENMASK(6, 0)
+#define BUCK_FALL_ENABLE	BIT(7)
+#define BUCK_RISE_RATE		GENMASK(14, 8)
+#define BUCK_RISE_ENABLE	BIT(15)
+#define BUCK_TRANS_DELAY	GENMASK(1, 0)
+#define BUCK_TRANS_ENABLE	GENMASK(5, 4)
+#define BUCK_SLEEP_ENABLE	BIT(8)
+#define PMIC_SRCLKEN_HW		BIT(4)
+#define VPROC_SLEEP_850MV	0x18
+
 /* Leave GPT1 (clock event), GPT2 (clock source) and LK's GPT4 alone. */
 #define GPT_IRQ_ENABLE		0x00
 #define GPT_IRQ_STATUS		0x04
@@ -207,6 +224,31 @@ module_param(cpu0_mode, uint, 0600);
 MODULE_PARM_DESC(cpu0_mode,
 		 "CPU0 in deep suspend: 0 retain, 1 guarded power-down, 2 power down, 3 test resume");
 
+static bool pmic_sleep = true;
+module_param(pmic_sleep, bool, 0600);
+MODULE_PARM_DESC(pmic_sleep, "Enable MT6323 hardware buck sleep control on supported boards");
+
+/* MT6323 BSP sleep-bank source, transition timing and VPROC retention voltage. */
+static const struct {
+	u16 reg, mask, val;
+} mt6572_pmic_sleep_regs[] = {
+	{ MT6323_VPROC_CON3, BUCK_SLEEP_SOURCE, FIELD_PREP_CONST(BUCK_SLEEP_SOURCE, 2) },
+	{ MT6323_VPROC_CON8, BUCK_FALL_RATE | BUCK_FALL_ENABLE | BUCK_RISE_ENABLE,
+	  0x17 | BUCK_FALL_ENABLE | BUCK_RISE_ENABLE },
+	{ MT6323_VPROC_CON11, BUCK_VOSEL, VPROC_SLEEP_850MV },
+	{ MT6323_VPROC_CON18, BUCK_TRANS_DELAY | BUCK_SLEEP_ENABLE,
+	  3 | BUCK_SLEEP_ENABLE },
+	{ MT6323_VSYS_CON3, GENMASK(1, 0) | BUCK_SLEEP_SOURCE,
+	  3 | FIELD_PREP_CONST(BUCK_SLEEP_SOURCE, 2) },
+	{ MT6323_VSYS_CON8, BUCK_FALL_RATE | BUCK_RISE_RATE | BUCK_RISE_ENABLE,
+	  0x23 | FIELD_PREP_CONST(BUCK_RISE_RATE, 0x11) | BUCK_RISE_ENABLE },
+	{ MT6323_VSYS_CON18, BUCK_TRANS_DELAY | BUCK_TRANS_ENABLE | BUCK_SLEEP_ENABLE,
+	  3 | FIELD_PREP_CONST(BUCK_TRANS_ENABLE, 1) | BUCK_SLEEP_ENABLE },
+	{ MT6323_VSYS_CON5, BUCK_HW_VOSEL, BUCK_HW_VOSEL },
+	{ MT6323_VPROC_CON5, BUCK_HW_VOSEL, BUCK_HW_VOSEL },
+	{ MT6323_TOP_CKCON0, PMIC_SRCLKEN_HW, PMIC_SRCLKEN_HW },
+};
+
 static const u16 pcm_vectors[] = {
 	0x340, 0x344, 0x348, 0x34c, 0x3d0, 0x3d4, 0x3d8, 0x3dc,
 };
@@ -248,6 +290,10 @@ struct mt6572_spm {
 	unsigned int gpt_hwirq;
 	struct device *dev;
 	dma_addr_t pcm_dma;
+	struct regmap *pmic;
+	unsigned int pmic_saved[ARRAY_SIZE(mt6572_pmic_sleep_regs)];
+	unsigned int pmic_applied;
+	unsigned int vproc_on, vsys_on;
 };
 
 static struct mt6572_spm *system_spm;
@@ -880,10 +926,135 @@ restore:
 	return ret ?: reset_ret;
 }
 
+static int mt6572_pmic_check_run_voltage(struct mt6572_spm *spm)
+{
+	unsigned int vproc, vsys;
+	int ret;
+
+	ret = regmap_read(spm->pmic, MT6323_VPROC_CON10, &vproc);
+	if (ret)
+		return ret;
+	ret = regmap_read(spm->pmic, MT6323_VSYS_CON10, &vsys);
+	if (ret)
+		return ret;
+	if ((vproc & BUCK_VOSEL) != spm->vproc_on || (vsys & BUCK_VOSEL) != spm->vsys_on)
+		return -EBUSY;
+	return 0;
+}
+
+static int mt6572_pmic_restore(struct mt6572_spm *spm)
+{
+	int ret;
+
+	while (spm->pmic_applied) {
+		unsigned int i = spm->pmic_applied - 1;
+
+		ret = regmap_update_bits(spm->pmic, mt6572_pmic_sleep_regs[i].reg,
+					 mt6572_pmic_sleep_regs[i].mask, spm->pmic_saved[i]);
+		if (ret)
+			return ret;
+		spm->pmic_applied--;
+	}
+	return mt6572_pmic_check_run_voltage(spm);
+}
+
+static int mt6572_spm_prepare_late(void)
+{
+	struct mt6572_spm *spm = system_spm;
+	unsigned int mode = READ_ONCE(cpu0_mode);
+	unsigned int vsys_sleep, value;
+	int ret, restore;
+
+	if (!spm->pmic)
+		return 0;
+	if (spm->pmic_applied) {
+		ret = mt6572_pmic_restore(spm);
+		if (ret)
+			return ret;
+	}
+	if (!READ_ONCE(pmic_sleep) ||
+	    (mode != MT6572_CPU0_POWER_DOWN && mode != MT6572_CPU0_TEST))
+		return 0;
+
+	ret = regmap_read(spm->pmic, MT6323_VPROC_CON9, &spm->vproc_on);
+	if (ret)
+		return ret;
+	ret = regmap_read(spm->pmic, MT6323_VSYS_CON9, &spm->vsys_on);
+	if (ret)
+		return ret;
+	ret = regmap_read(spm->pmic, MT6323_VSYS_CON11, &vsys_sleep);
+	if (ret)
+		return ret;
+	spm->vproc_on &= BUCK_VOSEL;
+	spm->vsys_on &= BUCK_VOSEL;
+	vsys_sleep &= BUCK_VOSEL;
+
+	/* The hardware ON bank must reproduce the existing awake voltage. */
+	ret = mt6572_pmic_check_run_voltage(spm);
+	if (ret == -EBUSY || spm->vproc_on < VPROC_SLEEP_850MV || vsys_sleep > spm->vsys_on) {
+		dev_warn_once(spm->dev, "MT6323 firmware voltage banks do not match suspend policy\n");
+		return 0;
+	}
+	if (ret)
+		return ret;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(mt6572_pmic_sleep_regs); i++) {
+		ret = regmap_read(spm->pmic, mt6572_pmic_sleep_regs[i].reg, &spm->pmic_saved[i]);
+		if (ret)
+			return ret;
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(mt6572_pmic_sleep_regs); i++) {
+		unsigned int reg = mt6572_pmic_sleep_regs[i].reg;
+		unsigned int mask = mt6572_pmic_sleep_regs[i].mask;
+		unsigned int val = mt6572_pmic_sleep_regs[i].val;
+
+		spm->pmic_applied++;
+		ret = regmap_update_bits(spm->pmic, reg, mask, val);
+		if (ret)
+			goto rollback;
+		ret = regmap_read(spm->pmic, reg, &value);
+		if (ret)
+			goto rollback;
+		if ((value & mask) != val) {
+			dev_warn(spm->dev, "MT6323 sleep register %#x read back %#x\n", reg, value);
+			ret = -EIO;
+			goto rollback;
+		}
+	}
+	ret = mt6572_pmic_check_run_voltage(spm);
+	if (ret)
+		goto rollback;
+
+	dev_info_once(spm->dev, "MT6323 sleep banks armed: VPROC %#x/%#x, VSYS %#x/%#x\n",
+		      spm->vproc_on, VPROC_SLEEP_850MV, spm->vsys_on, vsys_sleep);
+	return 0;
+
+rollback:
+	restore = mt6572_pmic_restore(spm);
+	if (restore)
+		dev_err(spm->dev, "MT6323 voltage rollback failed: %pe\n", ERR_PTR(restore));
+	return ret;
+}
+
+static void mt6572_spm_wake(void)
+{
+	struct mt6572_spm *spm = system_spm;
+	int ret;
+
+	if (!spm->pmic_applied)
+		return;
+	ret = mt6572_pmic_restore(spm);
+	if (ret)
+		dev_err(spm->dev, "MT6323 resume voltage restore failed: %pe\n", ERR_PTR(ret));
+	else
+		dev_info_once(spm->dev, "MT6323 awake voltage banks restored\n");
+}
+
 static void mt6572_spm_finish(void)
 {
 	struct mt6572_spm *spm = system_spm;
 
+	mt6572_spm_wake();
 	if (!spm->wdt_guard_active)
 		return;
 	/* Protect early device resume, then return the watchdog to its driver. */
@@ -894,7 +1065,9 @@ static void mt6572_spm_finish(void)
 
 static const struct platform_suspend_ops mt6572_spm_ops = {
 	.valid = suspend_valid_only_mem,
+	.prepare_late = mt6572_spm_prepare_late,
 	.enter = mt6572_spm_enter,
+	.wake = mt6572_spm_wake,
 	.finish = mt6572_spm_finish,
 };
 
@@ -1022,6 +1195,40 @@ static void mt6572_spm_init_trace(struct mt6572_spm *spm)
 	}
 }
 
+static int mt6572_spm_get_pmic(struct mt6572_spm *spm)
+{
+	struct device_node *node;
+	struct platform_device *pwrap;
+	unsigned int id;
+	int ret = 0;
+
+	node = of_parse_phandle(spm->dev->of_node, "mediatek,pmic-wrap", 0);
+	if (!node)
+		return 0;
+	pwrap = of_find_device_by_node(node);
+	of_node_put(node);
+	if (!pwrap)
+		return -EPROBE_DEFER;
+
+	spm->pmic = dev_get_regmap(&pwrap->dev, NULL);
+	if (!spm->pmic) {
+		ret = -EPROBE_DEFER;
+		goto out;
+	}
+	ret = regmap_read(spm->pmic, MT6323_CID, &id);
+	if (ret)
+		goto out;
+	if ((id & 0xff) != 0x23) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (!device_link_add(spm->dev, &pwrap->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
+		ret = -EINVAL;
+out:
+	put_device(&pwrap->dev);
+	return ret;
+}
+
 static int mt6572_spm_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1052,6 +1259,9 @@ static int mt6572_spm_probe(struct platform_device *pdev)
 	spm->sramrom = devm_ioremap(dev, MT6572_SRAMROM, 8);
 	spm->mcusys = devm_ioremap(dev, MT6572_MCUSYS, 4);
 	spm->wdt = devm_ioremap(dev, MT6572_WATCHDOG, 12);
+	ret = mt6572_spm_get_pmic(spm);
+	if (ret)
+		return dev_err_probe(dev, ret, "MT6323 sleep control unavailable\n");
 
 	clk = devm_clk_get_enabled(dev, "spm");
 	if (IS_ERR(clk))
