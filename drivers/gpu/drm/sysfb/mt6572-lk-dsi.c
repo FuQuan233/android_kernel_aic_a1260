@@ -62,6 +62,7 @@
 #define OVL_SRC_LAYERS		GENMASK(3, 0)
 #define OVL_LAYER_LOGO		BIT(2)
 #define OVL_LAYER_SCANOUT	BIT(3)
+#define OVL_L2_CON		0x070
 #define OVL_L3_CON		0x090
 #define OVL_L3_SRCKEY_EN	BIT(30)
 #define OVL_L3_RGB_SWAP		BIT(25)
@@ -74,6 +75,7 @@
 #define OVL_L3_ADDR		0x0a0
 #define OVL_L3_PITCH		0x0a4
 #define OVL_L3_SRC_PITCH	GENMASK(15, 0)
+#define OVL_RDMA2_CTRL		0x100
 #define OVL_RDMA3_CTRL		0x120
 
 #define RDMA_INT_ENABLE		0x000
@@ -128,8 +130,10 @@ static const u16 mt6572_mmsys_offsets[] = {
 	0x020, 0x030, 0x04c, 0x050, 0x054, 0x058, 0x120, 0x12c,
 };
 static const u16 mt6572_ovl_offsets[] = {
-	0x004, OVL_ROI_SIZE, 0x024, 0x028, OVL_L3_CON, 0x094, OVL_L3_SRC_SIZE,
-	OVL_L3_OFFSET, OVL_L3_ADDR, OVL_L3_PITCH, 0x128, 0x12c, 0x130,
+	0x004, OVL_ROI_SIZE, 0x024, 0x028,
+	OVL_L2_CON, 0x074, 0x078, 0x07c, 0x080, 0x084,
+	OVL_L3_CON, 0x094, OVL_L3_SRC_SIZE, OVL_L3_OFFSET, OVL_L3_ADDR, OVL_L3_PITCH,
+	0x108, 0x10c, 0x110, 0x128, 0x12c, 0x130,
 };
 static const u16 mt6572_rdma_offsets[] = {
 	0x000, RDMA_SIZE_CON0, RDMA_SIZE_CON1, 0x01c, 0x024, 0x02c, 0x030,
@@ -165,7 +169,7 @@ struct mt6572_lk_dsi_context {
 	u32 mipitx[ARRAY_SIZE(mt6572_mipitx_offsets)];
 	u32 cg0, cg1;
 	u32 mode, start, inten, clock;
-	u32 ovl_enable, ovl_sources, ovl_rdma, rdma_enable, mutex_enable;
+	u32 ovl_enable, ovl_sources, ovl_logo_rdma, ovl_rdma, rdma_enable, mutex_enable;
 };
 
 struct mt6572_lk_dsi {
@@ -317,7 +321,7 @@ static void mt6572_lk_scanout_release(void *data)
 
 int mt6572_lk_scanout_init(struct mt6572_lk_dsi *dsi, struct drm_crtc *crtc,
 			   const struct resource *mem, unsigned int pitch, unsigned int height,
-			   u32 *period_ns)
+			   u32 *period_ns, bool *logo_active)
 {
 	size_t buffer_size, stride;
 	resource_size_t address;
@@ -342,6 +346,7 @@ int mt6572_lk_scanout_init(struct mt6572_lk_dsi *dsi, struct drm_crtc *crtc,
 	}
 
 	dsi->front = address != dsi->scanout;
+	*logo_active = !!(readl(dsi->ovl + OVL_SRC_CON) & OVL_LAYER_LOGO);
 	dsi->buffer_stride = stride;
 	dsi->scanout_con = readl(dsi->ovl + OVL_L3_CON);
 	dsi->scanout_con &= ~(OVL_L3_FORMAT | OVL_L3_ALPHA_EN | OVL_L3_BYTE_SWAP |
@@ -391,7 +396,7 @@ EXPORT_SYMBOL_GPL(mt6572_lk_scanout_begin);
 int mt6572_lk_scanout_end(struct mt6572_lk_dsi *dsi, bool flip)
 {
 	unsigned long flags;
-	u32 status;
+	u32 status, sources;
 	int ret = 0;
 
 	if (!flip)
@@ -409,10 +414,13 @@ int mt6572_lk_scanout_end(struct mt6572_lk_dsi *dsi, bool flip)
 	spin_lock_irqsave(&dsi->irq_lock, flags);
 	/* Flush the write-combined back buffer before publishing its address. */
 	wmb();
-	/* The first flip replaces LK's RGB565 format and address together. */
+	/* Replace LK's format, colour key and logo together with the new frame. */
 	writel(dsi->scanout_con, dsi->ovl + OVL_L3_CON);
 	writel(dsi->scanout_pitch, dsi->ovl + OVL_L3_PITCH);
 	writel(dsi->scanout + (dsi->front ^ 1) * dsi->buffer_stride, dsi->ovl + OVL_L3_ADDR);
+	sources = readl(dsi->ovl + OVL_SRC_CON);
+	if (sources & OVL_LAYER_LOGO)
+		writel(sources & ~OVL_LAYER_LOGO, dsi->ovl + OVL_SRC_CON);
 	dsi->flip_pending = true;
 	writel((u32)~RDMA_FRAME_START, dsi->rdma + RDMA_INT_STATUS);
 	writel(0, dsi->mutex + DISP_MUTEX0_LOCK);
@@ -421,6 +429,8 @@ int mt6572_lk_scanout_end(struct mt6572_lk_dsi *dsi, bool flip)
 
 	if (!wait_for_completion_timeout(&dsi->flip_done, msecs_to_jiffies(FLIP_TIMEOUT_MS)))
 		ret = -ETIMEDOUT;
+	else if (sources & OVL_LAYER_LOGO)
+		dev_info(dsi->host.dev, "Replaced LK logo with the first DRM frame\n");
 
 unlock:
 	mutex_unlock(&dsi->flip_lock);
@@ -461,13 +471,12 @@ static void mt6572_lk_dsi_reset_host(void __iomem *regs)
 	writel(control & ~DSI_RESET, regs + DSI_CON_CTRL);
 }
 
-static int mt6572_lk_dsi_handoff_scanout(struct mt6572_lk_dsi *dsi)
+static int mt6572_lk_dsi_prepare_scanout(struct mt6572_lk_dsi *dsi)
 {
 	void __iomem *ovl = dsi->ovl;
 	void __iomem *mutex = dsi->mutex;
 	void __iomem *rdma = dsi->rdma;
-	u32 sources, layer, roi, status;
-	u32 commit = DISP_MUTEX_OVL;
+	u32 sources, roi, status;
 	u32 rdma_size = 0, height = 0;
 	int ret;
 
@@ -475,7 +484,6 @@ static int mt6572_lk_dsi_handoff_scanout(struct mt6572_lk_dsi *dsi)
 		return 0;
 
 	sources = readl(ovl + OVL_SRC_CON);
-	layer = readl(ovl + OVL_L3_CON);
 	roi = readl(ovl + OVL_ROI_SIZE);
 	if (readl(ovl + OVL_ENABLE) != 1 ||
 	    (sources & (OVL_SRC_LAYERS & ~OVL_LAYER_LOGO)) != OVL_LAYER_SCANOUT ||
@@ -486,9 +494,6 @@ static int mt6572_lk_dsi_handoff_scanout(struct mt6572_lk_dsi *dsi)
 	    !(readl(mutex + DISP_MUTEX0_MOD) & DISP_MUTEX_OVL) ||
 	    readl(mutex + DISP_MUTEX0_SOF) != DISP_MUTEX_SOF_DSI)
 		return -ENODEV;
-
-	if (readl(mutex + DISP_MUTEX0_LOCK))
-		return -EBUSY;
 
 	/* LK leaves the direct-link RDMA height at zero on Z1. */
 	if (rdma && (readl(mutex + DISP_MUTEX0_MOD) & DISP_MUTEX_RDMA) &&
@@ -502,20 +507,18 @@ static int mt6572_lk_dsi_handoff_scanout(struct mt6572_lk_dsi *dsi)
 			FIELD_GET(DSI_VACT_LINES, readl(dsi->regs + DSI_VACT_NL)))
 			height = FIELD_GET(OVL_ROI_HEIGHT, roi);
 	}
+	if (!height)
+		return 0;
+	if (readl(mutex + DISP_MUTEX0_LOCK))
+		return -EBUSY;
 
-	/* The running video pipeline latches changes on mutex release. */
+	/* Fix the geometry while leaving LK's logo composition active. */
 	writel(DISP_MUTEX_REQUEST, mutex + DISP_MUTEX0_LOCK);
 	ret = readl_poll_timeout(mutex + DISP_MUTEX0_LOCK, status,
 				 status & DISP_MUTEX_ACQUIRED, 10, 100000);
-	if (!ret) {
-		writel(sources & ~OVL_LAYER_LOGO, ovl + OVL_SRC_CON);
-		writel(layer & ~OVL_L3_SRCKEY_EN, ovl + OVL_L3_CON);
-		if (height) {
-			writel((rdma_size & ~RDMA_HEIGHT) | FIELD_PREP(RDMA_HEIGHT, height),
-			       rdma + RDMA_SIZE_CON1);
-			commit |= DISP_MUTEX_RDMA;
-		}
-	}
+	if (!ret)
+		writel((rdma_size & ~RDMA_HEIGHT) | FIELD_PREP(RDMA_HEIGHT, height),
+		       rdma + RDMA_SIZE_CON1);
 	writel(0, mutex + DISP_MUTEX0_LOCK);
 	if (ret)
 		return ret;
@@ -526,11 +529,34 @@ static int mt6572_lk_dsi_handoff_scanout(struct mt6572_lk_dsi *dsi)
 		return ret;
 
 	ret = readl_poll_timeout(mutex + DISP_MUTEX_COMMIT, status,
-				 !(status & commit), 10, 100000);
-	if (!ret && height)
+				 !(status & DISP_MUTEX_RDMA), 10, 100000);
+	if (!ret)
 		dev_info(dsi->host.dev, "Initialized LK direct-link RDMA height to %u lines\n",
 			 height);
 	return ret;
+}
+
+static bool mt6572_lk_dsi_adopt_panel(struct mt6572_lk_dsi *dsi,
+				     struct drm_panel *panel)
+{
+	bool adopted = false;
+
+	if (!of_device_is_compatible(panel->dev->of_node, "jiabo,z1-st7785m") ||
+	    !dsi->ovl || !dsi->rdma ||
+	    !(readl(dsi->regs + DSI_PHY_LCCON) & DSI_LC_HS_TX_EN) ||
+	    !(readl(dsi->ovl + OVL_SRC_CON) & OVL_LAYER_LOGO) ||
+	    (readl(dsi->rdma + RDMA_GLOBAL_CON) & (RDMA_ENGINE_EN | RDMA_MEMORY_MODE)) !=
+		RDMA_ENGINE_EN || mt6572_lk_dsi_prepare_scanout(dsi))
+		return false;
+
+	/* LK ran this panel's prepare sequence. There are no supply refs to take. */
+	mutex_lock(&panel->follower_lock);
+	if (list_empty(&panel->followers)) {
+		panel->prepared = true;
+		adopted = true;
+	}
+	mutex_unlock(&panel->follower_lock);
+	return adopted;
 }
 
 static ssize_t mt6572_lk_dsi_transfer(struct mipi_dsi_host *host,
@@ -606,6 +632,11 @@ static int mt6572_lk_dsi_attach(struct mipi_dsi_host *host,
 	if (!(start & BIT(0)) || !(mode & DSI_MODE_MASK))
 		return dev_err_probe(host->dev, -ENODEV, "LK DSI video link is inactive\n");
 
+	if (mt6572_lk_dsi_adopt_panel(dsi, panel)) {
+		dev_info(host->dev, "Keeping LK panel and video active during boot\n");
+		goto ready;
+	}
+
 	inten = readl(regs + DSI_INTEN);
 	clock = readl(regs + DSI_PHY_LCCON);
 	size = readl(regs + DSI_CMDQ_SIZE);
@@ -649,16 +680,15 @@ restore:
 	if (ret)
 		return dev_err_probe(host->dev, ret, "panel initialization failed\n");
 
-	ret = mt6572_lk_dsi_handoff_scanout(dsi);
+	ret = mt6572_lk_dsi_prepare_scanout(dsi);
 	if (ret)
-		dev_warn(host->dev, "Failed to retire LK logo layer: %pe\n", ERR_PTR(ret));
-	else if (dsi->ovl)
-		dev_info(host->dev, "LK logo layer retired\n");
+		dev_warn(host->dev, "Failed to prepare LK scanout: %pe\n", ERR_PTR(ret));
+	dev_info(host->dev, "Panel initialized, LK video mode resumed\n");
 
+ready:
 	/* Keep LK's backlight level when resuming the firmware scanout. */
 	dsi->panel = panel;
 	WRITE_ONCE(dsi->video_ready, true);
-	dev_info(host->dev, "Panel initialized, LK video mode resumed\n");
 	return 0;
 }
 
@@ -806,6 +836,7 @@ static int mt6572_lk_dsi_suspend_display(struct device *dev)
 	mt6572_lk_dsi_context_xfer(dsi, false);
 	ctx->ovl_enable = readl(dsi->ovl + OVL_ENABLE);
 	ctx->ovl_sources = readl(dsi->ovl + OVL_SRC_CON);
+	ctx->ovl_logo_rdma = readl(dsi->ovl + OVL_RDMA2_CTRL);
 	ctx->ovl_rdma = readl(dsi->ovl + OVL_RDMA3_CTRL);
 	ctx->rdma_enable = readl(dsi->rdma + RDMA_GLOBAL_CON);
 	ctx->mutex_enable = readl(dsi->mutex + DISP_MUTEX0_EN);
@@ -835,6 +866,7 @@ static int mt6572_lk_dsi_suspend_display(struct device *dev)
 	writel(0, regs + DSI_START);
 	writel(0, dsi->mutex + DISP_MUTEX0_EN);
 	writel(0, dsi->ovl + OVL_SRC_CON);
+	writel(0, dsi->ovl + OVL_RDMA2_CTRL);
 	writel(0, dsi->ovl + OVL_RDMA3_CTRL);
 	writel(0, dsi->ovl + OVL_ENABLE);
 	writel(ctx->rdma_enable & ~RDMA_ENGINE_EN, dsi->rdma + RDMA_GLOBAL_CON);
@@ -891,6 +923,7 @@ static int mt6572_lk_dsi_resume_display(struct device *dev)
 	dsi->command_mode = false;
 
 	trace_suspend_resume(TPS("mt6572_dsi_display_path"), 0, true);
+	writel(ctx->ovl_logo_rdma, dsi->ovl + OVL_RDMA2_CTRL);
 	writel(ctx->ovl_rdma, dsi->ovl + OVL_RDMA3_CTRL);
 	writel(ctx->ovl_sources, dsi->ovl + OVL_SRC_CON);
 	writel(ctx->ovl_enable, dsi->ovl + OVL_ENABLE);

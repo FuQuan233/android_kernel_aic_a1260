@@ -208,6 +208,7 @@ struct simpledrm_device {
 	struct drm_sysfb_device sysfb;
 	struct mt6572_lk_dsi *lk_scanout;
 	int flip_error;
+	bool lk_logo_active;
 
 	/* clocks */
 #if defined CONFIG_OF && defined CONFIG_COMMON_CLK
@@ -590,6 +591,28 @@ static const struct drm_mode_config_funcs simpledrm_mode_config_funcs = {
 	DRM_SYSFB_MODE_CONFIG_FUNCS,
 };
 
+static bool simpledrm_lk_frame_has_color(const struct drm_sysfb_device *sysfb,
+					const struct iosys_map *scanout)
+{
+	unsigned int width = sysfb->fb_mode.hdisplay;
+	__le32 pixels[64];
+
+	/* The back buffer is write-combined and uses XBGR8888. Ignore X. */
+	mb();
+	for (unsigned int y = 0; y < sysfb->fb_mode.vdisplay; y++) {
+		for (unsigned int x = 0; x < width; x += ARRAY_SIZE(pixels)) {
+			unsigned int count = min_t(unsigned int, width - x, ARRAY_SIZE(pixels));
+			size_t offset = (size_t)y * sysfb->fb_pitch + x * sizeof(*pixels);
+
+			iosys_map_memcpy_from(pixels, scanout, offset, count * sizeof(*pixels));
+			for (unsigned int i = 0; i < count; i++)
+				if (le32_to_cpu(pixels[i]) & 0x00ffffff)
+					return true;
+		}
+	}
+	return false;
+}
+
 static void simpledrm_lk_update(struct drm_plane *plane, struct drm_framebuffer *fb,
 				struct drm_plane_state *plane_state)
 {
@@ -599,6 +622,11 @@ static void simpledrm_lk_update(struct drm_plane *plane, struct drm_framebuffer 
 	struct iosys_map dst = sysfb->fb_addr;
 	size_t offset;
 	int idx, ret;
+	bool flip;
+
+	/* Empty commits before the first frame leave the firmware logo visible. */
+	if (!fb && sdev->lk_logo_active)
+		return;
 
 	if (!drm_dev_enter(dev, &idx))
 		return;
@@ -628,10 +656,19 @@ static void simpledrm_lk_update(struct drm_plane *plane, struct drm_framebuffer 
 		iosys_map_memset(&dst, 0, 0, (size_t)sysfb->fb_pitch * sysfb->fb_mode.vdisplay);
 	}
 
-	if (ret)
-		mt6572_lk_scanout_end(sdev->lk_scanout, false);
-	else
+	flip = !ret;
+	/* SurfaceFlinger presents black while the boot animation is loading. */
+	if (flip && sdev->lk_logo_active && !simpledrm_lk_frame_has_color(sysfb, &dst)) {
+		drm_info_once(dev, "Keeping LK logo over an initial black DRM frame\n");
+		flip = false;
+	}
+	if (flip) {
 		ret = mt6572_lk_scanout_end(sdev->lk_scanout, true);
+		if (!ret)
+			sdev->lk_logo_active = false;
+	} else {
+		mt6572_lk_scanout_end(sdev->lk_scanout, false);
+	}
 
 out:
 	drm_dev_exit(idx);
@@ -992,7 +1029,7 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 		if (ret)
 			return ERR_PTR(ret);
 		ret = mt6572_lk_scanout_init(sdev->lk_scanout, crtc, mem, stride, height,
-					    &period_ns);
+					    &period_ns, &sdev->lk_logo_active);
 		if (ret)
 			return ERR_PTR(ret);
 		if (period_ns)
