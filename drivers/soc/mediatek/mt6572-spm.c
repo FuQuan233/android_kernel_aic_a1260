@@ -148,6 +148,24 @@
 #define PMIC_SRCLKEN_HW		BIT(4)
 #define PMIC_OSC_HW		BIT(5)
 #define PMIC_LDO_LP_HW		BIT(0)
+#define PMIC_VTCXO_ENABLE	BIT(10)
+#define PMIC_VTCXO_ON_CTRL	BIT(11)
+#define PMIC_CLKSQ_AUX_EN	BIT(1)
+#define PMIC_RTC_75K_PDN	BIT(6)
+#define PMIC_DRV_32K_PDN	BIT(11)
+#define PMIC_BUCK_32K_PDN	BIT(15)
+#define PMIC_EFUSE_CK_PDN	BIT(12)
+#define PMIC_AUXADC_WAKE_PDN	BIT(15)
+#define PMIC_AUXADC_SDM_PDN	BIT(4)
+#define PMIC_AUXADC_CTL_PDN	BIT(5)
+#define PMIC_AUD26M_DIV4_PDN	BIT(7)
+#define PMIC_AUXADC_SEL_HW	BIT(3)
+#define PMIC_AUXADC_CLK_HW	BIT(7)
+#define PMIC_AUXADC_CLK_SEL	BIT(14)
+#define PMIC_AUXADC_DECI_DELAY	GENMASK(15, 14)
+#define PMIC_AUXADC_VREF_DIS	BIT(15)
+#define MT6323_RTC_SPAR0		0x8030
+#define PMIC_RTC_EXT_32K	BIT(6)
 #define VPROC_SLEEP_850MV	0x18
 
 /* Leave GPT1 (clock event), GPT2 (clock source) and LK's GPT4 alone. */
@@ -262,25 +280,46 @@ static const struct mt6572_pmic_sleep_reg mt6572_pmic_buck_sleep_regs[] = {
 	{ MT6323_TOP_CKCON0, PMIC_SRCLKEN_HW, PMIC_SRCLKEN_HW },
 };
 
-/*
- * Select hardware low-power control without changing rail enables or voltage.
- * Keep the firmware policy for the VTCXO rail (26 MHz).
- */
+/* BSP clock and LDO suspend policy, with the 32 kHz driver kept available. */
 static const struct mt6572_pmic_sleep_reg mt6572_pmic_ldo_sleep_regs[] = {
 	{ MT6323_ANALDO_CON2, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW },  /* VA */
 	{ MT6323_DIGLDO_CON0, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW },  /* VIO28 */
 	{ MT6323_DIGLDO_CON2, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW },  /* VUSB */
+	{ MT6323_DIGLDO_CON3, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW },  /* VMC */
+	{ MT6323_DIGLDO_CON5, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW },  /* VMCH */
 	{ MT6323_DIGLDO_CON6, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW },  /* VEMC */
+	{ MT6323_DIGLDO_CON13, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW }, /* VSIM1 */
+	{ MT6323_DIGLDO_CON14, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW }, /* VSIM2 */
 	{ MT6323_DIGLDO_CON47, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW }, /* VM */
 	{ MT6323_DIGLDO_CON49, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW }, /* VIO18 */
-	{ MT6323_TOP_CKCON0, PMIC_OSC_HW, PMIC_OSC_HW },
+	{ MT6323_TOP_CKPDN0, PMIC_CLKSQ_AUX_EN | PMIC_RTC_75K_PDN |
+	  PMIC_DRV_32K_PDN | PMIC_BUCK_32K_PDN,
+	  PMIC_CLKSQ_AUX_EN | PMIC_RTC_75K_PDN | PMIC_BUCK_32K_PDN },
+	{ MT6323_TOP_CKPDN1, PMIC_EFUSE_CK_PDN | PMIC_AUXADC_WAKE_PDN,
+	  PMIC_EFUSE_CK_PDN },
+	{ MT6323_TOP_CKPDN2, PMIC_AUXADC_SDM_PDN | PMIC_AUXADC_CTL_PDN |
+	  PMIC_AUD26M_DIV4_PDN, PMIC_AUXADC_CTL_PDN },
+	{ MT6323_TOP_CKCON1, PMIC_AUXADC_CLK_SEL, 0 },
+	{ MT6323_AUXADC_CON19, PMIC_AUXADC_DECI_DELAY,
+	  FIELD_PREP_CONST(PMIC_AUXADC_DECI_DELAY, 1) },
+	{ MT6323_AUXADC_CON26, PMIC_AUXADC_VREF_DIS, PMIC_AUXADC_VREF_DIS },
+	{ MT6323_TOP_CKCON0, PMIC_OSC_HW | PMIC_AUXADC_SEL_HW | PMIC_AUXADC_CLK_HW,
+	  PMIC_OSC_HW | PMIC_AUXADC_SEL_HW | PMIC_AUXADC_CLK_HW },
+};
+
+/* Keep the oscillator powered on boards using the internal RTC clock. */
+static const struct mt6572_pmic_sleep_reg mt6572_pmic_vtcxo_sleep_reg = {
+	MT6323_ANALDO_CON1, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW,
 };
 
 static const struct mt6572_pmic_sleep_reg *mt6572_pmic_sleep_reg(unsigned int i)
 {
 	if (i < ARRAY_SIZE(mt6572_pmic_buck_sleep_regs))
 		return &mt6572_pmic_buck_sleep_regs[i];
-	return &mt6572_pmic_ldo_sleep_regs[i - ARRAY_SIZE(mt6572_pmic_buck_sleep_regs)];
+	i -= ARRAY_SIZE(mt6572_pmic_buck_sleep_regs);
+	if (i < ARRAY_SIZE(mt6572_pmic_ldo_sleep_regs))
+		return &mt6572_pmic_ldo_sleep_regs[i];
+	return &mt6572_pmic_vtcxo_sleep_reg;
 }
 
 static const u16 pcm_vectors[] = {
@@ -327,7 +366,7 @@ struct mt6572_spm {
 	dma_addr_t pcm_dma;
 	struct regmap *pmic;
 	unsigned int pmic_saved[ARRAY_SIZE(mt6572_pmic_buck_sleep_regs) +
-				ARRAY_SIZE(mt6572_pmic_ldo_sleep_regs)];
+				ARRAY_SIZE(mt6572_pmic_ldo_sleep_regs) + 1];
 	unsigned int pmic_applied;
 	unsigned int vproc_on, vsys_on;
 };
@@ -1008,11 +1047,27 @@ static int mt6572_pmic_restore(struct mt6572_spm *spm)
 	return mt6572_pmic_check_run_voltage(spm);
 }
 
+static bool mt6572_pmic_vtcxo_lp_supported(struct mt6572_spm *spm)
+{
+	unsigned int value;
+
+	/* The BSP's RTC_SPAR0 records whether an external crystal is fitted. */
+	if (regmap_read(spm->pmic, MT6323_RTC_SPAR0, &value) ||
+	    (value & PMIC_RTC_EXT_32K))
+		return false;
+	if (regmap_read(spm->pmic, MT6323_ANALDO_CON1, &value))
+		return false;
+
+	return (value & (PMIC_VTCXO_ENABLE | PMIC_VTCXO_ON_CTRL)) ==
+	       PMIC_VTCXO_ENABLE;
+}
+
 static int mt6572_spm_prepare_late(void)
 {
 	struct mt6572_spm *spm = system_spm;
 	unsigned int mode = READ_ONCE(cpu0_mode);
 	bool ldo_sleep = READ_ONCE(pmic_ldo_sleep);
+	bool vtcxo_sleep = false;
 	unsigned int count = ARRAY_SIZE(mt6572_pmic_buck_sleep_regs);
 	unsigned int vsys_sleep, value;
 	int ret, restore;
@@ -1050,8 +1105,12 @@ static int mt6572_spm_prepare_late(void)
 	if (ret)
 		return ret;
 
-	if (ldo_sleep)
+	if (ldo_sleep) {
 		count += ARRAY_SIZE(mt6572_pmic_ldo_sleep_regs);
+		vtcxo_sleep = mt6572_pmic_vtcxo_lp_supported(spm);
+		if (vtcxo_sleep)
+			count++;
+	}
 	for (unsigned int i = 0; i < count; i++) {
 		const struct mt6572_pmic_sleep_reg *setting = mt6572_pmic_sleep_reg(i);
 
@@ -1083,7 +1142,9 @@ static int mt6572_spm_prepare_late(void)
 	dev_info_once(spm->dev, "MT6323 sleep banks armed: VPROC %#x/%#x, VSYS %#x/%#x\n",
 		      spm->vproc_on, VPROC_SLEEP_850MV, spm->vsys_on, vsys_sleep);
 	if (ldo_sleep)
-		dev_info_once(spm->dev, "MT6323 LDO and oscillator sleep control armed, including VM\n");
+		dev_info_once(spm->dev, "MT6323 LDO, oscillator and AUXADC sleep control armed\n");
+	if (vtcxo_sleep)
+		dev_info_once(spm->dev, "MT6323 VTCXO low-power mode armed\n");
 	return 0;
 
 rollback:
