@@ -43,6 +43,30 @@ static int mtk_rtc_write_trigger(struct mt6397_rtc *rtc)
 	return ret;
 }
 
+static int mtk_rtc_set_lk_fastboot(struct notifier_block *nb,
+				  unsigned long action, void *data)
+{
+	struct mt6397_rtc *rtc = container_of(nb, struct mt6397_rtc,
+					    reboot_notifier);
+	const char *cmd = data;
+	int ret;
+
+	if (action != SYS_RESTART || !cmd || strcmp(cmd, "bootloader"))
+		return NOTIFY_DONE;
+
+	mutex_lock(&rtc->lock);
+	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_PDN1,
+				 RTC_PDN1_LK_FASTBOOT, RTC_PDN1_LK_FASTBOOT);
+	if (!ret)
+		ret = mtk_rtc_write_trigger(rtc);
+	mutex_unlock(&rtc->lock);
+	if (ret)
+		dev_err(rtc->rtc_dev->dev.parent,
+			"failed to set LK fastboot flag: %d\n", ret);
+
+	return NOTIFY_DONE;
+}
+
 static int mtk_rtc_soc_read(void *priv, unsigned int offset,
 			    void *val, size_t bytes)
 {
@@ -463,6 +487,14 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 		if (ret)
 			return dev_err_probe(&pdev->dev, ret,
 					     "Failed to register RTC SOC storage\n");
+	}
+	if (of_property_read_bool(pdev->dev.of_node, "mediatek,lk-fastboot")) {
+		rtc->reboot_notifier.notifier_call = mtk_rtc_set_lk_fastboot;
+		ret = devm_register_reboot_notifier(&pdev->dev,
+						   &rtc->reboot_notifier);
+		if (ret)
+			dev_warn(&pdev->dev,
+				 "failed to register LK fastboot handler: %d\n", ret);
 	}
 	if (rtc->data->poweroff)
 		return devm_register_sys_off_handler(&pdev->dev,

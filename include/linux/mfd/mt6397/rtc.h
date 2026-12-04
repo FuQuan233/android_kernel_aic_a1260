@@ -11,6 +11,7 @@
 
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/regmap.h>
 #include <linux/rtc.h>
 
@@ -58,6 +59,8 @@
 #define RTC_AL_MTH_MASK        0x000f
 #define RTC_AL_YEA_MASK        0x007f
 
+#define RTC_PDN1               0x002c
+#define RTC_PDN1_LK_FASTBOOT    BIT(13)
 #define RTC_PDN2               0x002e
 #define RTC_PDN2_PWRON_ALARM   BIT(4)
 
@@ -74,6 +77,7 @@ struct mtk_rtc_data {
 
 struct mt6397_rtc {
 	struct rtc_device       *rtc_dev;
+	struct notifier_block   reboot_notifier;
 
 	/* Protect register access from multiple tasks */
 	struct mutex            lock;

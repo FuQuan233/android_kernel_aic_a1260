@@ -77,6 +77,13 @@ properties:
 
       start-year: true
 
+      mediatek,lk-fastboot:
+        type: boolean
+        description:
+          Set bit 13 of RTC_PDN1 on a bootloader reboot. The board's
+          Little Kernel bootloader consumes and clears this bit to enter
+          fastboot.
+
     required:
       - compatible
 

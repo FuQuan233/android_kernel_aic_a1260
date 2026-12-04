@@ -264,6 +264,7 @@
 
 			rtc {
 				compatible = "mediatek,mt6323-rtc";
+				mediatek,lk-fastboot;
 
 				nvmem-layout {
 					compatible = "fixed-layout";
