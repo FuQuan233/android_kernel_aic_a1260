@@ -264,13 +264,14 @@ static const struct mt6572_pmic_sleep_reg mt6572_pmic_buck_sleep_regs[] = {
 
 /*
  * Select hardware low-power control without changing rail enables or voltage.
- * Keep the firmware policy for VTCXO (26 MHz) and VM (DRAM supply).
+ * Keep the firmware policy for the VTCXO rail (26 MHz).
  */
 static const struct mt6572_pmic_sleep_reg mt6572_pmic_ldo_sleep_regs[] = {
 	{ MT6323_ANALDO_CON2, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW },  /* VA */
 	{ MT6323_DIGLDO_CON0, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW },  /* VIO28 */
 	{ MT6323_DIGLDO_CON2, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW },  /* VUSB */
 	{ MT6323_DIGLDO_CON6, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW },  /* VEMC */
+	{ MT6323_DIGLDO_CON47, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW }, /* VM */
 	{ MT6323_DIGLDO_CON49, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW }, /* VIO18 */
 	{ MT6323_TOP_CKCON0, PMIC_OSC_HW, PMIC_OSC_HW },
 };
@@ -1082,7 +1083,7 @@ static int mt6572_spm_prepare_late(void)
 	dev_info_once(spm->dev, "MT6323 sleep banks armed: VPROC %#x/%#x, VSYS %#x/%#x\n",
 		      spm->vproc_on, VPROC_SLEEP_850MV, spm->vsys_on, vsys_sleep);
 	if (ldo_sleep)
-		dev_info_once(spm->dev, "MT6323 LDO and oscillator sleep control armed\n");
+		dev_info_once(spm->dev, "MT6323 LDO and oscillator sleep control armed, including VM\n");
 	return 0;
 
 rollback:
