@@ -146,6 +146,8 @@
 #define BUCK_TRANS_ENABLE	GENMASK(5, 4)
 #define BUCK_SLEEP_ENABLE	BIT(8)
 #define PMIC_SRCLKEN_HW		BIT(4)
+#define PMIC_OSC_HW		BIT(5)
+#define PMIC_LDO_LP_HW		BIT(0)
 #define VPROC_SLEEP_850MV	0x18
 
 /* Leave GPT1 (clock event), GPT2 (clock source) and LK's GPT4 alone. */
@@ -233,10 +235,16 @@ static bool pmic_sleep = true;
 module_param(pmic_sleep, bool, 0600);
 MODULE_PARM_DESC(pmic_sleep, "Enable MT6323 hardware buck sleep control on supported boards");
 
-/* MT6323 BSP sleep-bank source, transition timing and VPROC retention voltage. */
-static const struct {
+static bool pmic_ldo_sleep = true;
+module_param(pmic_ldo_sleep, bool, 0600);
+MODULE_PARM_DESC(pmic_ldo_sleep, "Enable MT6323 LDO and oscillator hardware sleep control");
+
+struct mt6572_pmic_sleep_reg {
 	u16 reg, mask, val;
-} mt6572_pmic_sleep_regs[] = {
+};
+
+/* MT6323 BSP sleep-bank source, transition timing and VPROC retention voltage. */
+static const struct mt6572_pmic_sleep_reg mt6572_pmic_buck_sleep_regs[] = {
 	{ MT6323_VPROC_CON3, BUCK_SLEEP_SOURCE, FIELD_PREP_CONST(BUCK_SLEEP_SOURCE, 2) },
 	{ MT6323_VPROC_CON8, BUCK_FALL_RATE | BUCK_FALL_ENABLE | BUCK_RISE_ENABLE,
 	  0x17 | BUCK_FALL_ENABLE | BUCK_RISE_ENABLE },
@@ -253,6 +261,26 @@ static const struct {
 	{ MT6323_VPROC_CON5, BUCK_HW_VOSEL, BUCK_HW_VOSEL },
 	{ MT6323_TOP_CKCON0, PMIC_SRCLKEN_HW, PMIC_SRCLKEN_HW },
 };
+
+/*
+ * Select hardware low-power control without changing rail enables or voltage.
+ * Keep the firmware policy for VTCXO (26 MHz) and VM (DRAM supply).
+ */
+static const struct mt6572_pmic_sleep_reg mt6572_pmic_ldo_sleep_regs[] = {
+	{ MT6323_ANALDO_CON2, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW },  /* VA */
+	{ MT6323_DIGLDO_CON0, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW },  /* VIO28 */
+	{ MT6323_DIGLDO_CON2, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW },  /* VUSB */
+	{ MT6323_DIGLDO_CON6, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW },  /* VEMC */
+	{ MT6323_DIGLDO_CON49, PMIC_LDO_LP_HW, PMIC_LDO_LP_HW }, /* VIO18 */
+	{ MT6323_TOP_CKCON0, PMIC_OSC_HW, PMIC_OSC_HW },
+};
+
+static const struct mt6572_pmic_sleep_reg *mt6572_pmic_sleep_reg(unsigned int i)
+{
+	if (i < ARRAY_SIZE(mt6572_pmic_buck_sleep_regs))
+		return &mt6572_pmic_buck_sleep_regs[i];
+	return &mt6572_pmic_ldo_sleep_regs[i - ARRAY_SIZE(mt6572_pmic_buck_sleep_regs)];
+}
 
 static const u16 pcm_vectors[] = {
 	0x340, 0x344, 0x348, 0x34c, 0x3d0, 0x3d4, 0x3d8, 0x3dc,
@@ -297,7 +325,8 @@ struct mt6572_spm {
 	struct device *dev;
 	dma_addr_t pcm_dma;
 	struct regmap *pmic;
-	unsigned int pmic_saved[ARRAY_SIZE(mt6572_pmic_sleep_regs)];
+	unsigned int pmic_saved[ARRAY_SIZE(mt6572_pmic_buck_sleep_regs) +
+				ARRAY_SIZE(mt6572_pmic_ldo_sleep_regs)];
 	unsigned int pmic_applied;
 	unsigned int vproc_on, vsys_on;
 };
@@ -967,9 +996,10 @@ static int mt6572_pmic_restore(struct mt6572_spm *spm)
 
 	while (spm->pmic_applied) {
 		unsigned int i = spm->pmic_applied - 1;
+		const struct mt6572_pmic_sleep_reg *setting = mt6572_pmic_sleep_reg(i);
 
-		ret = regmap_update_bits(spm->pmic, mt6572_pmic_sleep_regs[i].reg,
-					 mt6572_pmic_sleep_regs[i].mask, spm->pmic_saved[i]);
+		ret = regmap_update_bits(spm->pmic, setting->reg, setting->mask,
+					 spm->pmic_saved[i]);
 		if (ret)
 			return ret;
 		spm->pmic_applied--;
@@ -981,6 +1011,8 @@ static int mt6572_spm_prepare_late(void)
 {
 	struct mt6572_spm *spm = system_spm;
 	unsigned int mode = READ_ONCE(cpu0_mode);
+	bool ldo_sleep = READ_ONCE(pmic_ldo_sleep);
+	unsigned int count = ARRAY_SIZE(mt6572_pmic_buck_sleep_regs);
 	unsigned int vsys_sleep, value;
 	int ret, restore;
 
@@ -1017,25 +1049,28 @@ static int mt6572_spm_prepare_late(void)
 	if (ret)
 		return ret;
 
-	for (unsigned int i = 0; i < ARRAY_SIZE(mt6572_pmic_sleep_regs); i++) {
-		ret = regmap_read(spm->pmic, mt6572_pmic_sleep_regs[i].reg, &spm->pmic_saved[i]);
+	if (ldo_sleep)
+		count += ARRAY_SIZE(mt6572_pmic_ldo_sleep_regs);
+	for (unsigned int i = 0; i < count; i++) {
+		const struct mt6572_pmic_sleep_reg *setting = mt6572_pmic_sleep_reg(i);
+
+		ret = regmap_read(spm->pmic, setting->reg, &spm->pmic_saved[i]);
 		if (ret)
 			return ret;
 	}
-	for (unsigned int i = 0; i < ARRAY_SIZE(mt6572_pmic_sleep_regs); i++) {
-		unsigned int reg = mt6572_pmic_sleep_regs[i].reg;
-		unsigned int mask = mt6572_pmic_sleep_regs[i].mask;
-		unsigned int val = mt6572_pmic_sleep_regs[i].val;
+	for (unsigned int i = 0; i < count; i++) {
+		const struct mt6572_pmic_sleep_reg *setting = mt6572_pmic_sleep_reg(i);
 
 		spm->pmic_applied++;
-		ret = regmap_update_bits(spm->pmic, reg, mask, val);
+		ret = regmap_update_bits(spm->pmic, setting->reg, setting->mask, setting->val);
 		if (ret)
 			goto rollback;
-		ret = regmap_read(spm->pmic, reg, &value);
+		ret = regmap_read(spm->pmic, setting->reg, &value);
 		if (ret)
 			goto rollback;
-		if ((value & mask) != val) {
-			dev_warn(spm->dev, "MT6323 sleep register %#x read back %#x\n", reg, value);
+		if ((value & setting->mask) != setting->val) {
+			dev_warn(spm->dev, "MT6323 sleep register %#x read back %#x\n",
+				 setting->reg, value);
 			ret = -EIO;
 			goto rollback;
 		}
@@ -1046,6 +1081,8 @@ static int mt6572_spm_prepare_late(void)
 
 	dev_info_once(spm->dev, "MT6323 sleep banks armed: VPROC %#x/%#x, VSYS %#x/%#x\n",
 		      spm->vproc_on, VPROC_SLEEP_850MV, spm->vsys_on, vsys_sleep);
+	if (ldo_sleep)
+		dev_info_once(spm->dev, "MT6323 LDO and oscillator sleep control armed\n");
 	return 0;
 
 rollback:
