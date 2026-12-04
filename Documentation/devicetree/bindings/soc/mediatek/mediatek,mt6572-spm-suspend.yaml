@@ -43,6 +43,10 @@ properties:
     type: boolean
     description: Power down CPU0 during suspend to RAM and resume through SRAMROM
 
+  mediatek,infra-power-down:
+    type: boolean
+    description: Allow PCM to power down INFRA and DDR PHY during CPU0 power-down
+
   memory-region:
     maxItems: 1
     description: Reserved RAM holding the CPU0 suspend stage across a warm reset
@@ -59,5 +63,8 @@ required:
   - mediatek,gic
   - mediatek,wakeup-timer
   - interrupts
+
+dependencies:
+  mediatek,infra-power-down: [mediatek,cpu0-power-down]
 
 additionalProperties: false
