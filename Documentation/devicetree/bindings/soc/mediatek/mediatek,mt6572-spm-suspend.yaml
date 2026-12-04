@@ -35,6 +35,10 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: GPT controller providing the RTC-clocked GPT3 wake guard
 
+  mediatek,pmic-wrap:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: MT6323 PMIC wrapper providing hardware voltage control during suspend
+
   mediatek,cpu0-power-down:
     type: boolean
     description: Power down CPU0 during suspend to RAM and resume through SRAMROM
