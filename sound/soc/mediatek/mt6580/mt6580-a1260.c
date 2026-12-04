@@ -58,6 +58,8 @@ static const struct snd_soc_dapm_route a1260_routes[] = {
 static const struct snd_soc_dapm_route z1_routes[] = {
 	{ "Speaker", NULL, "HPL" },
 	{ "Speaker", NULL, "HPR" },
+	{ "Headphone", NULL, "HPL" },
+	{ "Headphone", NULL, "HPR" },
 	{ "AIN1", NULL, "Main Mic" },
 };
 
@@ -65,7 +67,9 @@ static int a1260_link_init(struct snd_soc_pcm_runtime *rtd)
 {
 	struct snd_soc_dapm_context *dapm = snd_soc_card_to_dapm(rtd->card);
 
-	snd_soc_dapm_disable_pin(dapm, "Headphone");
+	/* On Z1, the jack taps HPL/HPR before the switched speaker amp. */
+	if (!of_device_is_compatible(rtd->card->dev->of_node, "jiabo,z1-audio"))
+		snd_soc_dapm_disable_pin(dapm, "Headphone");
 	snd_soc_dapm_enable_pin(dapm, "Speaker");
 	return snd_soc_dapm_sync(dapm);
 }
