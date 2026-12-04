@@ -94,6 +94,7 @@ struct mt6323_battery_sample {
 	int voltage_mv;
 	int ntc_mv;
 	int voltage_peak_mv;
+	int voltage_min_mv;
 	bool charging;
 	bool present;
 	bool valid;
@@ -244,11 +245,13 @@ static int mt6323_battery_read_voltage(struct mt6323_charger *chg,
 {
 	int mv, sum = 0, i;
 
+	sample->voltage_min_mv = INT_MAX;
 	for (i = 0; i < count; i++) {
 		mv = mt6323_adc_read(chg->map, 7, MT6323_AUXADC_ADC0, 4);
 		if (mv < 0)
 			return mv;
 		sample->voltage_peak_mv = max(sample->voltage_peak_mv, mv);
+		sample->voltage_min_mv = min(sample->voltage_min_mv, mv);
 		sum += mv;
 	}
 	sample->voltage_mv = sum / count;
@@ -412,7 +415,7 @@ static void mt6323_battery_update(struct mt6323_charger *chg,
 	struct mt6323_gauge *gauge = &chg->gauge;
 	time64_t boot_now = ktime_get_boottime_seconds();
 	time64_t sleep_sec;
-	int ocv, temp = 250;
+	int ocv, anchor, spread, temp = 250;
 	u8 soc;
 	int ret;
 
@@ -451,15 +454,20 @@ static void mt6323_battery_update(struct mt6323_charger *chg,
 		ocv = mt6323_battery_ocv(chg);
 		mt6323_gauge_seed(gauge, now, boot_now, sample->voltage_mv,
 				  ocv, temp, chg->saved_soc);
-		dev_info(chg->dev, "BSP OAM gauge: %d%%, VBAT %d mV, wakeup OCV %d mV, RTC SOC %d\n",
-			 gauge->capacity, sample->voltage_mv, ocv, chg->saved_soc);
+		dev_info(chg->dev, "BSP OAM gauge: %d%%, VBAT %d mV, wakeup OCV %d mV, RTC SOC %d, Qmax %d mAh\n",
+			 gauge->capacity, sample->voltage_mv, ocv, chg->saved_soc, gauge->qmax_mah);
 	} else {
 		ocv = gauge->sleep_ocv;
 		sleep_sec = gauge->sleep_sec;
+		spread = sample->voltage_peak_mv - sample->voltage_min_mv;
 		mt6323_gauge_build_curve(gauge, temp / 10);
-		if (mt6323_gauge_reconcile_sleep(gauge, sample->voltage_mv, sample->charging))
-			dev_info(chg->dev, "standby gauge: %lld s, OCV %d mV, VBAT %d mV, target SOC %d%%\n",
-				 sleep_sec, ocv, sample->voltage_mv, 100 - gauge->d5);
+		anchor = mt6323_gauge_reconcile_sleep(gauge, sample->voltage_mv, spread,
+						     chg->online, sample->charging);
+		if (anchor)
+			dev_info(chg->dev,
+				 "standby gauge: %lld s, %s anchor %d mV, VBAT %d mV, target SOC %d%%\n",
+				 sleep_sec, anchor == ocv ? "PMIC OCV" : "relaxed VBAT",
+				 anchor, sample->voltage_mv, 100 - gauge->d5);
 		if (chg->online)
 			gauge->sleep_sec = 0;
 		mt6323_gauge_update(gauge, now, boot_now, sample->voltage_mv, chg->online,

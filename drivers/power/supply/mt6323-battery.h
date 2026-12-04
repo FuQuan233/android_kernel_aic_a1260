@@ -15,6 +15,10 @@
 #define MT6323_EMPTY_MV		3400
 #define MT6323_SLEEP_REBASE_SEC	3600
 #define MT6323_OCV_MAX_DELTA_MV	90
+#define MT6323_SLEEP_RELAX_SEC	300
+#define MT6323_SLEEP_SPREAD_MV	30
+#define MT6323_SLEEP_LOAD_MV	40
+#define Z1_BATTERY_CAPACITY_MAH	1200
 
 struct mt6323_gauge {
 	struct mt6323_profile_point curve[MT6323_PROFILE_SIZE];
@@ -29,8 +33,10 @@ struct mt6323_gauge {
 	int counter_mv;
 	int compensated_mv;
 	int sleep_ocv;
+	int sleep_vbat;
 	int d5;
 	int capacity;
+	bool sleep_relaxed;
 	bool ready;
 };
 
@@ -84,10 +90,14 @@ static void mt6323_gauge_build_curve(struct mt6323_gauge *gauge, int temp)
 		gauge->curve[i].mohms = mt6323_gauge_lerp(temp, t0, t1, lo[i].mohms, hi[i].mohms);
 	}
 	gauge->profile_temp = temp;
-	if (!gauge->ready)
-		gauge->qmax_mah = mt6323_gauge_lerp(temp, t0, t1,
-						 mt6323_profile_qmax[upper - 1],
-						 mt6323_profile_qmax[upper]);
+	if (!gauge->ready) {
+		int qmax = mt6323_gauge_lerp(temp, t0, t1, mt6323_profile_qmax[upper - 1],
+					   mt6323_profile_qmax[upper]);
+
+		/* Keep the BSP's temperature dependence, scaled to the Z1 cell. */
+		gauge->qmax_mah = DIV_ROUND_CLOSEST(qmax * Z1_BATTERY_CAPACITY_MAH,
+						   mt6323_profile_qmax[2]);
+	}
 }
 
 static void mt6323_gauge_lookup(const struct mt6323_gauge *gauge, int mv,
@@ -153,6 +163,8 @@ static void mt6323_gauge_seed(struct mt6323_gauge *gauge, time64_t now, time64_t
 	gauge->sampled = now;
 	gauge->sleep_sec = 0;
 	gauge->sleep_ocv = 0;
+	gauge->sleep_vbat = 0;
+	gauge->sleep_relaxed = false;
 	gauge->ready = true;
 }
 
@@ -169,21 +181,47 @@ static void mt6323_gauge_integrate(struct mt6323_gauge *gauge, s64 charge_01mas)
 	gauge->counter_mv = mt6323_gauge_ocv(gauge, dod);
 }
 
-static bool mt6323_gauge_reconcile_sleep(struct mt6323_gauge *gauge, int mv, bool charging)
+static int mt6323_gauge_reconcile_sleep(struct mt6323_gauge *gauge, int mv, int spread,
+				       bool online, bool charging)
 {
+	bool relaxed = gauge->sleep_relaxed;
+	int previous_mv = gauge->sleep_vbat;
 	int dod, resistance, ocv = gauge->sleep_ocv;
 
 	gauge->sleep_ocv = 0;
-	if (charging || !ocv || ocv > gauge->counter_mv || ocv < mv ||
-	    abs(ocv - mv) > MT6323_OCV_MAX_DELTA_MV)
-		return false;
+	gauge->sleep_relaxed = false;
+	if (online)
+		gauge->sleep_vbat = 0;
+	if (charging || gauge->sleep_sec < MT6323_SLEEP_REBASE_SEC)
+		return 0;
+
+	if (!ocv || ocv < mv || ocv - mv > MT6323_OCV_MAX_DELTA_MV) {
+		/* If ADC8 does not refresh, use two consistent, uncharged VBAT
+		 * samples from separate long sleeps.
+		 */
+		if (online || !relaxed)
+			return 0;
+		gauge->sleep_vbat = 0;
+		if (spread > MT6323_SLEEP_SPREAD_MV)
+			return 0;
+		gauge->sleep_vbat = mv;
+		if (!previous_mv || abs(previous_mv - mv) > MT6323_SLEEP_SPREAD_MV)
+			return 0;
+		/* VBAT still includes wakeup load; use the higher reading and
+		 * leave headroom for voltage sag before looking up the BSP curve.
+		 */
+		ocv = max(previous_mv, mv) + MT6323_SLEEP_LOAD_MV;
+	}
+	if (ocv >= gauge->counter_mv)
+		return 0;
 
 	mt6323_gauge_lookup(gauge, ocv, &dod, &resistance);
 	mt6323_gauge_reset(gauge, dod);
 	/* Set the discharge target and let normal UI smoothing catch up. */
 	gauge->d5 = max(gauge->d5, dod);
 	gauge->sleep_sec = 0;
-	return true;
+	gauge->sleep_vbat = 0;
+	return ocv;
 }
 
 static void mt6323_gauge_update(struct mt6323_gauge *gauge, time64_t now, time64_t boot_now,
@@ -258,6 +296,7 @@ static void mt6323_gauge_resume(struct mt6323_gauge *gauge, time64_t elapsed,
 
 	gauge->sleep_sec += elapsed;
 	gauge->sleep_ocv = 0;
+	gauge->sleep_relaxed = elapsed >= MT6323_SLEEP_RELAX_SEC;
 	if (gauge->sleep_sec >= MT6323_SLEEP_REBASE_SEC && ocv != old_ocv)
 		gauge->sleep_ocv = ocv;
 }
