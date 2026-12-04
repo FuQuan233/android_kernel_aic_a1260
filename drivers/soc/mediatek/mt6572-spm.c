@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * MT6572 system sleep using the MediaTek BSP PCM. Retain the memory fabric
- * and optionally power down CPU0 after the secondary CPU is offline.
+ * MT6572 system sleep using the MediaTek BSP PCM. CPU0 and the memory
+ * fabric can power down after the secondary CPU is offline.
  */
 #include <linux/clk.h>
 #include <linux/bitfield.h>
+#include <linux/console.h>
 #include <linux/moduleparam.h>
 #include <linux/of_irq.h>
 #include <linux/cpu.h>
@@ -224,6 +225,10 @@ module_param(cpu0_mode, uint, 0600);
 MODULE_PARM_DESC(cpu0_mode,
 		 "CPU0 in deep suspend: 0 retain, 1 guarded power-down, 2 power down, 3 test resume");
 
+static bool infra_power_down = true;
+module_param(infra_power_down, bool, 0600);
+MODULE_PARM_DESC(infra_power_down, "Allow INFRA and DDR PHY power-down on supported boards");
+
 static bool pmic_sleep = true;
 module_param(pmic_sleep, bool, 0600);
 MODULE_PARM_DESC(pmic_sleep, "Enable MT6323 hardware buck sleep control on supported boards");
@@ -279,6 +284,7 @@ struct mt6572_spm {
 	void __iomem *mcusys;
 	void __iomem *wdt;
 	void __iomem *trace;
+	bool infra_pdn_supported;
 	bool trace_resume_active;
 	bool wdt_guard_active;
 	u32 wdt_saved_mode, wdt_saved_length;
@@ -417,7 +423,8 @@ static void mt6572_pcm_seed(void __iomem *base, unsigned int reg, u32 sync)
 	writel(0, base + SPM_PCM_PWR_IO_EN);
 }
 
-static int mt6572_pcm_prepare(struct mt6572_spm *spm, bool gpt_guard, bool cpu0_pdn)
+static int mt6572_pcm_prepare(struct mt6572_spm *spm, bool gpt_guard,
+			      bool cpu0_pdn, bool infra_pdn)
 {
 	void __iomem *base = spm->base;
 	u32 val;
@@ -453,16 +460,19 @@ static int mt6572_pcm_prepare(struct mt6572_spm *spm, bool gpt_guard, bool cpu0_
 	for (i = 0; i < ARRAY_SIZE(pcm_vectors); i++)
 		writel(suspend_vectors[i], base + pcm_vectors[i]);
 
-	/* Keep INFRA and DDR PHY powered in both CPU0 modes. */
+	/* The BSP PCM sequences INFRA and DDR PHY together and retains DRAM. */
 	val = readl(base + SPM_CLK_CON);
-	val |= CLK_DISABLE_INFRA_PWR |
-		CLK_LOCK_INFRA_DCM | CLK_SRCLKENA_MASK | CLK_CXO32K_REMOVE_MD |
-		CLK_SETTLE_FROM_MD;
-	if (cpu0_pdn)
-		val &= ~CLK_DISABLE_DORM_PWR;
-	else
+	val &= ~(CLK_DISABLE_DORM_PWR | CLK_DISABLE_INFRA_PWR);
+	val |= CLK_LOCK_INFRA_DCM | CLK_SRCLKENA_MASK | CLK_CXO32K_REMOVE_MD |
+	       CLK_SETTLE_FROM_MD;
+	if (!infra_pdn)
+		val |= CLK_DISABLE_INFRA_PWR;
+	if (!cpu0_pdn)
 		val |= CLK_DISABLE_DORM_PWR;
 	writel(val, base + SPM_CLK_CON);
+	if ((readl(base + SPM_CLK_CON) ^ val) &
+	    (CLK_DISABLE_DORM_PWR | CLK_DISABLE_INFRA_PWR))
+		return -EIO;
 	writel(CLK_SETTLE_TICKS, base + SPM_CLK_SETTLE);
 	writel(0, base + SPM_PCM_SRC_REQ);
 	writel(0xff, base + SPM_APMCU_PWRCTL);
@@ -707,7 +717,8 @@ static int mt6572_cpu0_finish(unsigned long arg)
 }
 
 static int mt6572_cpu0_suspend(struct mt6572_spm *spm, bool test, bool test_resume,
-			       bool gpt_guard, u32 *gic_saved, bool *gic_masked, bool *resumed)
+			       bool gpt_guard, bool infra_pdn, u32 *gic_saved,
+			       bool *gic_masked, bool *resumed)
 {
 	struct mt6572_cpu0_finisher finish = {
 		.spm = spm,
@@ -770,6 +781,10 @@ static int mt6572_cpu0_suspend(struct mt6572_spm *spm, bool test, bool test_resu
 	ret = cpu_suspend((unsigned long)&finish, mt6572_cpu0_finish);
 	*resumed = !ret;
 
+	if (test && infra_pdn && *resumed)
+		dev_info(spm->dev, "INFRA wake: GIC distributor CTLR %#x -> %#x before restore\n",
+			 gic_ctx.dist_ctrl, readl_relaxed(spm->gic_dist + GIC_DIST_CTRL));
+
 	writel(boot_addr, spm->sramrom + BOOT_SLV_ADDR);
 	writel(BOOT_SLV_CFG_KEY | boot_cfg, spm->sramrom + BOOT_SLV_CFG);
 	writel(cache_cfg, spm->mcusys);
@@ -801,6 +816,9 @@ static int mt6572_spm_enter(suspend_state_t state)
 	bool test_resume = mode == MT6572_CPU0_TEST_RESUME;
 	bool test = test_resume || mode == MT6572_CPU0_TEST;
 	bool cpu0_pdn = mode == MT6572_CPU0_TEST || mode == MT6572_CPU0_POWER_DOWN;
+	/* A live console requires the BSP's separate polled UART restore. */
+	bool infra_pdn = cpu0_pdn && spm->infra_pdn_supported &&
+			 READ_ONCE(console_suspend_enabled) && READ_ONCE(infra_power_down);
 	bool cpu0_resumed = false;
 	bool gic_masked = false;
 	void __iomem *trace = test ? spm->trace : NULL;
@@ -831,10 +849,11 @@ static int mt6572_spm_enter(suspend_state_t state)
 		vectors[i] = readl(base + pcm_vectors[i]);
 
 	writel(PCM_KEY | BIT(0), base + SPM_POWERON_CONFIG);
-	dev_info(spm->dev, "PCM prepare: power=%#x cpu0_mode=%u\n", status, mode);
-	ret = mt6572_pcm_prepare(spm, guard_ms != 0, cpu0_pdn);
+	ret = mt6572_pcm_prepare(spm, guard_ms != 0, cpu0_pdn, infra_pdn);
 	if (ret)
 		goto restore;
+	dev_info(spm->dev, "PCM prepare: power=%#x cpu0_mode=%u infra_ddr_pdn=%u clk=%#x\n",
+		 status, mode, infra_pdn, readl(base + SPM_CLK_CON));
 	if (pm_wakeup_pending() || mt6572_spm_eint_pending(spm)) {
 		ret = -EBUSY;
 		goto restore;
@@ -850,7 +869,7 @@ static int mt6572_spm_enter(suspend_state_t state)
 		if (test)
 			WRITE_ONCE(cpu0_mode, MT6572_CPU0_RETENTION);
 		ret = mt6572_cpu0_suspend(spm, test, test_resume, guard_ms != 0,
-					 gic_saved, &gic_masked, &cpu0_resumed);
+					 infra_pdn, gic_saved, &gic_masked, &cpu0_resumed);
 	} else {
 		mt6572_spm_mask_gic(spm, gic_saved, guard_ms != 0);
 		gic_masked = true;
@@ -1259,6 +1278,8 @@ static int mt6572_spm_probe(struct platform_device *pdev)
 	spm->sramrom = devm_ioremap(dev, MT6572_SRAMROM, 8);
 	spm->mcusys = devm_ioremap(dev, MT6572_MCUSYS, 4);
 	spm->wdt = devm_ioremap(dev, MT6572_WATCHDOG, 12);
+	spm->infra_pdn_supported = of_property_read_bool(dev->of_node,
+							"mediatek,infra-power-down");
 	ret = mt6572_spm_get_pmic(spm);
 	if (ret)
 		return dev_err_probe(dev, ret, "MT6323 sleep control unavailable\n");
