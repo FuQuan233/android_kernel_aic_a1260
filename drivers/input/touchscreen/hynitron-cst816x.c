@@ -23,6 +23,10 @@
 #define CST816X_NUM_KEYS	5
 #define CST836U_REPORT_REG	0x00
 #define CST836U_CHIP_ID_REG	0xaa
+#define CST836U_FW_ID_REG	0xa7
+#define CST836U_POWER_REG	0xa5
+#define CST836U_ALT_POWER_REG	0xe5
+#define CST836U_HIBERNATE	0x03
 
 struct cst816x_touch {
 	u8 gest;
@@ -41,6 +45,7 @@ struct cst816x_priv {
 	unsigned int keycodemax;
 	bool is_cst836u;
 	bool key_contact;
+	u8 sleep_reg;
 };
 
 static int cst816x_parse_keycodes(struct device *dev, struct cst816x_priv *priv)
@@ -262,6 +267,49 @@ static irqreturn_t cst816x_irq_cb(int irq, void *cookie)
 	return IRQ_HANDLED;
 }
 
+static int cst816x_suspend(struct device *dev)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct cst816x_priv *priv = i2c_get_clientdata(client);
+	u8 command[] = { priv->sleep_reg, CST836U_HIBERNATE };
+	int ret;
+
+	if (!priv->sleep_reg)
+		return 0;
+
+	disable_irq(client->irq);
+	touch_overlay_sync_frame(&priv->touch_overlay, priv->input);
+	priv->key_contact = false;
+	input_report_key(priv->input, BTN_TOUCH, 0);
+	input_sync(priv->input);
+
+	ret = i2c_master_send(client, command, sizeof(command));
+	if (ret == sizeof(command))
+		return 0;
+
+	/* A failed transfer can leave the controller in hibernate. */
+	ret = ret < 0 ? ret : -EIO;
+	dev_err(dev, "failed to hibernate touchscreen: %d\n", ret);
+	cst816x_reset(priv);
+	enable_irq(client->irq);
+	return ret;
+}
+
+static int cst816x_resume(struct device *dev)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct cst816x_priv *priv = i2c_get_clientdata(client);
+
+	if (priv->sleep_reg) {
+		cst816x_reset(priv);
+		enable_irq(client->irq);
+	}
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(cst816x_pm_ops, cst816x_suspend, cst816x_resume);
+
 static int cst816x_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -284,13 +332,30 @@ static int cst816x_probe(struct i2c_client *client)
 		cst816x_reset(priv);
 
 	if (priv->is_cst836u) {
-		u8 id;
+		u8 id, fw_id;
 
 		error = cst816x_i2c_read_register(priv, CST836U_CHIP_ID_REG, &id,
 						 sizeof(id));
 		if (error)
 			return dev_err_probe(dev, error, "cannot read CST836U ID\n");
-		dev_info(dev, "CST836U chip ID 0x%02x\n", id);
+		/* The stock driver chooses the hibernate register by chip and firmware ID. */
+		if (priv->reset) {
+			error = cst816x_i2c_read_register(priv, CST836U_FW_ID_REG,
+							 &fw_id, sizeof(fw_id));
+			if (error)
+				return dev_err_probe(dev, error, "cannot read CST836U firmware ID\n");
+
+			if (fw_id == 0xb4 ||
+			    (fw_id == 0xb6 && (id & ~BIT(1)) != 0x11))
+				priv->sleep_reg = CST836U_ALT_POWER_REG;
+			else
+				priv->sleep_reg = CST836U_POWER_REG;
+
+			dev_info(dev, "CST836U chip ID %#02x, firmware ID %#02x, sleep register %#02x\n",
+				 id, fw_id, priv->sleep_reg);
+		} else {
+			dev_info(dev, "CST836U chip ID 0x%02x\n", id);
+		}
 	} else {
 		error = cst816x_parse_keycodes(dev, priv);
 		if (error)
@@ -306,6 +371,8 @@ static int cst816x_probe(struct i2c_client *client)
 					  dev_driver_string(dev), priv);
 	if (error)
 		return dev_err_probe(dev, error, "irq request failed\n");
+
+	i2c_set_clientdata(client, priv);
 
 	return 0;
 }
@@ -328,6 +395,7 @@ static struct i2c_driver cst816x_driver = {
 	.driver = {
 		.name = "cst816x",
 		.of_match_table = cst816x_of_match,
+		.pm = pm_sleep_ptr(&cst816x_pm_ops),
 	},
 	.id_table = cst816x_id,
 	.probe = cst816x_probe,
