@@ -2489,7 +2489,13 @@ MODULE_DEVICE_TABLE(of, of_pwrap_match_tbl);
 
 static int pwrap_register_children(struct pmic_wrapper *wrp)
 {
-	wrp->regmap = devm_regmap_init(wrp->dev, NULL, wrp, wrp->slave->regops->regmap);
+	struct regmap_config config = *wrp->slave->regops->regmap;
+
+	/* The MT6572 WACS2 transfer polls atomically, including at power-off. */
+	if (wrp->master->type == PWRAP_MT6572)
+		config.fast_io = true;
+
+	wrp->regmap = devm_regmap_init(wrp->dev, NULL, wrp, &config);
 	if (IS_ERR(wrp->regmap))
 		return PTR_ERR(wrp->regmap);
 

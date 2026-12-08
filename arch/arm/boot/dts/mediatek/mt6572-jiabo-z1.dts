@@ -262,6 +262,10 @@
 			#address-cells = <0>;
 			#interrupt-cells = <2>;
 
+			power-controller {
+				compatible = "mediatek,mt6323-pwrc";
+			};
+
 			rtc {
 				compatible = "mediatek,mt6323-rtc";
 				mediatek,lk-fastboot;

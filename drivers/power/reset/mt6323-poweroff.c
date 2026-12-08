@@ -16,26 +16,59 @@
 #include <linux/mfd/mt6397/rtc.h>
 #include <linux/reboot.h>
 
+#define MT6323_RTC_PROT		0x0036
+#define MT6323_RTC_BBPU_PWREN	BIT(0)
+#define MT6323_RTC_BBPU_AUTO	BIT(3)
+
 struct mt6323_pwrc {
 	struct device *dev;
 	struct regmap *regmap;
 	u32 base;
+	bool mt6572;
 };
+
+static int mt6323_pwrc_write(struct mt6323_pwrc *pwrc, u32 reg, u32 value)
+{
+	unsigned int val;
+	int ret;
+
+	ret = regmap_write(pwrc->regmap, pwrc->base + reg, value);
+	if (ret)
+		return ret;
+	ret = regmap_write(pwrc->regmap, pwrc->base + RTC_WRTGR_MT6323, 1);
+	if (ret)
+		return ret;
+
+	if (pwrc->mt6572)
+		return regmap_read_poll_timeout_atomic(pwrc->regmap,
+				pwrc->base + RTC_BBPU, val, !(val & RTC_BBPU_CBUSY),
+				MTK_RTC_POLL_DELAY_US, MTK_RTC_POLL_TIMEOUT);
+
+	return regmap_read_poll_timeout(pwrc->regmap,
+				pwrc->base + RTC_BBPU, val, !(val & RTC_BBPU_CBUSY),
+				MTK_RTC_POLL_DELAY_US, MTK_RTC_POLL_TIMEOUT);
+}
 
 static int mt6323_do_pwroff(struct sys_off_data *data)
 {
 	struct mt6323_pwrc *pwrc = data->cb_data;
-	unsigned int val;
+	unsigned int bbpu = RTC_BBPU_KEY;
 	int ret;
 
-	regmap_write(pwrc->regmap, pwrc->base + RTC_BBPU, RTC_BBPU_KEY);
-	regmap_write(pwrc->regmap, pwrc->base + RTC_WRTGR_MT6323, 1);
+	if (pwrc->mt6572) {
+		/* Unlock RTC writes and keep alarm power-on enabled, as in LK. */
+		ret = mt6323_pwrc_write(pwrc, MT6323_RTC_PROT, 0x586a);
+		if (!ret)
+			ret = mt6323_pwrc_write(pwrc, MT6323_RTC_PROT, 0x9136);
+		if (ret) {
+			dev_err(pwrc->dev, "failed to unlock RTC: %d\n", ret);
+			return NOTIFY_DONE;
+		}
+		bbpu |= MT6323_RTC_BBPU_PWREN | MT6323_RTC_BBPU_AUTO;
+	}
 
-	ret = regmap_read_poll_timeout(pwrc->regmap,
-					pwrc->base + RTC_BBPU, val,
-					!(val & RTC_BBPU_CBUSY),
-					MTK_RTC_POLL_DELAY_US,
-					MTK_RTC_POLL_TIMEOUT);
+	dev_emerg(pwrc->dev, "dropping RTC BBPU power hold\n");
+	ret = mt6323_pwrc_write(pwrc, RTC_BBPU, bbpu);
 	if (ret)
 		dev_err(pwrc->dev, "failed to write BBPU: %d\n", ret);
 
@@ -65,6 +98,8 @@ static int mt6323_pwrc_probe(struct platform_device *pdev)
 	pwrc->base = res->start;
 	pwrc->regmap = mt6397_chip->regmap;
 	pwrc->dev = &pdev->dev;
+	pwrc->mt6572 = of_device_is_compatible(pdev->dev.parent->parent->of_node,
+					     "mediatek,mt6572-pwrap");
 
 	ret = devm_register_sys_off_handler(pwrc->dev,
 					    SYS_OFF_MODE_POWER_OFF,
