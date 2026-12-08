@@ -16,6 +16,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
+#include <linux/power_supply.h>
 #include <linux/soc/mediatek/mt6580-usb.h>
 #include <linux/usb/role.h>
 #include <linux/usb/usb_phy_generic.h>
@@ -59,6 +60,7 @@ struct mtk_glue {
 	enum usb_role role;
 	struct usb_role_switch *role_sw;
 	struct device *vbus_detector;
+	struct notifier_block vbus_nb;
 	bool mt6580, mt6572;
 	struct wakeup_source *enumeration_ws;
 	bool clocks_gated, phy_suspended, pm_masked;
@@ -608,6 +610,32 @@ static int mtk_musb_get_vbus_detector(struct mtk_glue *glue)
 	return 0;
 }
 
+static int mtk_musb_vbus_changed(struct notifier_block *nb, unsigned long event,
+				void *data)
+{
+	struct mtk_glue *glue = container_of(nb, struct mtk_glue, vbus_nb);
+	struct device *dev = &glue->musb_pdev->dev;
+	struct power_supply *psy = data;
+	union power_supply_propval online;
+	struct musb *musb;
+
+	if (event != PSY_EVENT_PROP_CHANGED ||
+	    psy->dev.parent != glue->vbus_detector ||
+	    psy->desc->type != POWER_SUPPLY_TYPE_USB ||
+	    power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &online))
+		return NOTIFY_DONE;
+
+	/* The PMIC sees cable loss even when the peripheral misses its IRQ. */
+	device_lock(dev);
+	if (device_is_bound(dev)) {
+		musb = dev_get_drvdata(dev);
+		usb_udc_vbus_handler(&musb->g, online.intval);
+	}
+	device_unlock(dev);
+
+	return NOTIFY_OK;
+}
+
 static int mtk_musb_probe(struct platform_device *pdev)
 {
 	struct musb_hdrc_platform_data *pdata;
@@ -734,8 +762,18 @@ static int mtk_musb_probe(struct platform_device *pdev)
 		goto err_device_register;
 	}
 
+	if (IS_REACHABLE(CONFIG_CHARGER_MT6323) && IS_REACHABLE(CONFIG_USB_GADGET) &&
+	    glue->mt6572 && glue->vbus_detector && pdata->mode == USB_DR_MODE_PERIPHERAL) {
+		glue->vbus_nb.notifier_call = mtk_musb_vbus_changed;
+		ret = power_supply_reg_notifier(&glue->vbus_nb);
+		if (ret)
+			goto err_unregister_musb;
+	}
+
 	return 0;
 
+err_unregister_musb:
+	platform_device_unregister(glue->musb_pdev);
 err_device_register:
 	clk_bulk_disable_unprepare(MTK_MUSB_CLKS_NUM, glue->clks);
 err_enable_clk:
@@ -751,6 +789,9 @@ static void mtk_musb_remove(struct platform_device *pdev)
 	struct mtk_glue *glue = platform_get_drvdata(pdev);
 	struct platform_device *usb_phy = glue->usb_phy;
 
+	if (IS_REACHABLE(CONFIG_CHARGER_MT6323) && IS_REACHABLE(CONFIG_USB_GADGET) &&
+	    glue->vbus_nb.notifier_call)
+		power_supply_unreg_notifier(&glue->vbus_nb);
 	platform_device_unregister(glue->musb_pdev);
 	usb_phy_generic_unregister(usb_phy);
 }
