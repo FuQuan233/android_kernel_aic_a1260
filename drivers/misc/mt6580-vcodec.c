@@ -1140,7 +1140,11 @@ static int vc_mmio_mmap(struct vc_file *ctx, struct vm_area_struct *vma)
 	u32 region_size;
 	int ret;
 
-	if (!capable(CAP_SYS_RAWIO))
+	/*
+	 * MT6572 uses a private device node with DAC and SELinux access
+	 * controls. This mapping only covers the validated codec resources.
+	 */
+	if (!ctx->vc->mt6572 && !capable(CAP_SYS_RAWIO))
 		return -EPERM;
 	if (!(vma->vm_flags & VM_SHARED) || (vma->vm_flags & VM_EXEC))
 		return -EINVAL;
@@ -1227,7 +1231,7 @@ static int vc_open(struct inode *inode, struct file *file)
 	struct vc_file *ctx;
 	int ret;
 
-	if (!capable(CAP_SYS_RAWIO))
+	if (!vc->mt6572 && !capable(CAP_SYS_RAWIO))
 		return -EPERM;
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)
