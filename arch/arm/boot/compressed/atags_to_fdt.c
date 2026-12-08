@@ -14,6 +14,9 @@
 #endif
 
 #define NR_BANKS 16
+#define ATAG_MTK_BOOT 0x41000802
+#define MTK_BOOT_KPOC 8
+#define MTK_BOOT_LOW_POWER_KPOC 9
 
 static int node_offset(void *fdt, const char *node_path)
 {
@@ -209,6 +212,12 @@ int atags_to_fdt(void *atag_list, void *fdt, int total_space)
 					initrd_start);
 			setprop_cell(fdt, "/chosen", "linux,initrd-end",
 					initrd_start + initrd_size);
+		} else if (atag->hdr.tag == ATAG_MTK_BOOT && atag->hdr.size == 3 &&
+			   !fdt_node_check_compatible(fdt, 0, "jiabo,z1")) {
+			const uint32_t mode = *(const uint32_t *)&atag->u;
+
+			if (mode == MTK_BOOT_KPOC || mode == MTK_BOOT_LOW_POWER_KPOC)
+				setprop_string(fdt, "/firmware/android", "mode", "charger");
 		} else if (atag->hdr.tag == ATAG_SERIAL) {
 			char serno[16+2];
 			hex_str(serno, atag->u.serialnr.high);

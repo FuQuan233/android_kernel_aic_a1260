@@ -10,6 +10,12 @@
 	model = "Jiabo Z1";
 	compatible = "jiabo,z1", "mediatek,mt6572";
 
+	firmware {
+		android {
+			compatible = "android,firmware";
+		};
+	};
+
 	arch-timer {
 		compatible = "arm,armv7-timer";
 		interrupt-parent = <&gic>;

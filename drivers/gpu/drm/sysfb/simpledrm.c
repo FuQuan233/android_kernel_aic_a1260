@@ -737,11 +737,17 @@ static void simpledrm_lk_disable_vblank(struct drm_crtc *crtc)
 
 static void simpledrm_lk_crtc_enable(struct drm_crtc *crtc, struct drm_atomic_state *state)
 {
+	struct simpledrm_device *sdev = container_of(crtc, struct simpledrm_device, crtc);
+
 	drm_crtc_vblank_on(crtc);
+	mt6572_lk_scanout_charger_backlight(sdev->lk_scanout, true);
 }
 
 static void simpledrm_lk_crtc_disable(struct drm_crtc *crtc, struct drm_atomic_state *state)
 {
+	struct simpledrm_device *sdev = container_of(crtc, struct simpledrm_device, crtc);
+
+	mt6572_lk_scanout_charger_backlight(sdev->lk_scanout, false);
 	drm_crtc_vblank_off(crtc);
 }
 

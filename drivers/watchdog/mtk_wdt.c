@@ -51,6 +51,7 @@
 #define WDT_MODE_IRQ_EN		(1 << 3)
 #define WDT_MODE_AUTO_START	(1 << 4)
 #define WDT_MODE_DUAL_EN	(1 << 6)
+#define WDT_MODE_DDR_RESERVE	(1 << 7)
 #define WDT_MODE_CNT_SEL	(1 << 8)
 #define WDT_MODE_KEY		0x22000000
 
@@ -241,6 +242,10 @@ static int mtk_wdt_restart(struct watchdog_device *wdt_dev,
 			   unsigned long action, void *data)
 {
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
+	struct device_node *node = wdt_dev->parent->of_node;
+	const char *command = data;
+	bool mt6572 = of_device_is_compatible(node, "mediatek,mt6572-wdt");
+	bool charger = mt6572 && command && !strcmp(command, "charger");
 	void __iomem *wdt_base;
 	u32 reg;
 
@@ -249,11 +254,13 @@ static int mtk_wdt_restart(struct watchdog_device *wdt_dev,
 	/* Enable reset in order to issue a system reset instead of an IRQ */
 	reg = readl(wdt_base + WDT_MODE);
 	reg &= ~WDT_MODE_IRQ_EN;
-	if (of_device_is_compatible(wdt_dev->parent->of_node, "mediatek,mt6580-wdt")) {
-		/* LK checks RTC fastboot when the power-key bypass flag is clear. */
+	if (mt6572 || of_device_is_compatible(node, "mediatek,mt6580-wdt")) {
+		/* Start with the power-key bypass off for LK's special modes. */
 		reg &= ~(WDT_MODE_EN | WDT_MODE_DUAL_EN | WDT_MODE_AUTO_START);
 		reg |= WDT_MODE_EXRST_EN;
-		if (!data || strcmp(data, "bootloader"))
+		if (charger)
+			reg &= ~WDT_MODE_DDR_RESERVE;
+		else if (!command || strcmp(command, "bootloader"))
 			reg |= WDT_MODE_AUTO_START;
 	}
 	writel(reg | WDT_MODE_KEY, wdt_base + WDT_MODE);

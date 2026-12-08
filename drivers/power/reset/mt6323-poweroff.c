@@ -14,8 +14,10 @@
 #include <linux/platform_device.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/mfd/mt6397/rtc.h>
+#include <linux/mfd/mt6323/registers.h>
 #include <linux/reboot.h>
 
+#define MT6323_CHRDET		BIT(5)
 #define MT6323_RTC_PROT		0x0036
 #define MT6323_RTC_BBPU_PWREN	BIT(0)
 #define MT6323_RTC_BBPU_AUTO	BIT(3)
@@ -53,6 +55,7 @@ static int mt6323_do_pwroff(struct sys_off_data *data)
 {
 	struct mt6323_pwrc *pwrc = data->cb_data;
 	unsigned int bbpu = RTC_BBPU_KEY;
+	unsigned int charger;
 	int ret;
 
 	if (pwrc->mt6572) {
@@ -74,6 +77,14 @@ static int mt6323_do_pwroff(struct sys_off_data *data)
 
 	/* Wait some time until system down, otherwise, notice with a warn */
 	mdelay(1000);
+
+	/* VBUS can keep the platform powered after PWRBB is released. */
+	if (pwrc->mt6572 &&
+	    !regmap_read(pwrc->regmap, MT6323_CHR_CON0, &charger) &&
+	    (charger & MT6323_CHRDET)) {
+		dev_emerg(pwrc->dev, "USB present, restarting into charger mode\n");
+		do_kernel_restart("charger");
+	}
 
 	WARN_ONCE(1, "Unable to power off system\n");
 

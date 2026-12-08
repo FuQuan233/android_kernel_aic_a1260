@@ -4,6 +4,7 @@
  * LK provides the video timing and D-PHY setup.
  */
 
+#include <linux/backlight.h>
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
@@ -206,7 +207,28 @@ struct mt6572_lk_dsi {
 	bool command_mode;
 	bool video_ready;
 	bool suspended;
+	bool charger_boot;
 };
+
+void mt6572_lk_scanout_charger_backlight(struct mt6572_lk_dsi *dsi, bool enable)
+{
+	struct backlight_device *backlight;
+
+	if (!IS_REACHABLE(CONFIG_BACKLIGHT_CLASS_DEVICE) ||
+	    !dsi->charger_boot || !dsi->panel || !dsi->panel->backlight)
+		return;
+
+	backlight = dsi->panel->backlight;
+	if (enable) {
+		if (!backlight->props.brightness)
+			backlight_device_set_brightness(backlight,
+				DIV_ROUND_UP(backlight->props.max_brightness, 4));
+		backlight_enable(backlight);
+	} else {
+		backlight_disable(backlight);
+	}
+}
+EXPORT_SYMBOL_GPL(mt6572_lk_scanout_charger_backlight);
 
 static void mt6572_lk_update_irq(struct mt6572_lk_dsi *dsi)
 {
@@ -1060,6 +1082,7 @@ static const struct mipi_dsi_host_ops mt6572_lk_dsi_ops = {
 static int mt6572_lk_dsi_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct device_node *android;
 	struct mt6572_lk_dsi *dsi;
 	struct resource scanout;
 	int ret;
@@ -1067,6 +1090,12 @@ static int mt6572_lk_dsi_probe(struct platform_device *pdev)
 	dsi = devm_kzalloc(dev, sizeof(*dsi), GFP_KERNEL);
 	if (!dsi)
 		return -ENOMEM;
+
+	android = of_find_node_by_path("/firmware/android");
+	if (android) {
+		dsi->charger_boot = of_property_match_string(android, "mode", "charger") == 0;
+		of_node_put(android);
+	}
 
 	mutex_init(&dsi->flip_lock);
 	spin_lock_init(&dsi->irq_lock);
