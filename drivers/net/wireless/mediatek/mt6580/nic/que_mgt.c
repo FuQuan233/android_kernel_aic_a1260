@@ -613,19 +613,11 @@ VOID qmInit(IN P_ADAPTER_T prAdapter)
 
 /* ASSERT(prQM->u4TimeToAdjust && prQM->u4TimeToUpdateQueLen); */
 
-	/* 1 20 1 1 4 1 */
-	prQM->au4CurrentTcResource[TC0_INDEX] = NIC_TX_BUFF_COUNT_TC0;
-	prQM->au4CurrentTcResource[TC1_INDEX] = NIC_TX_BUFF_COUNT_TC1;
-	prQM->au4CurrentTcResource[TC2_INDEX] = NIC_TX_BUFF_COUNT_TC2;
-	prQM->au4CurrentTcResource[TC3_INDEX] = NIC_TX_BUFF_COUNT_TC3;
-	prQM->au4CurrentTcResource[TC4_INDEX] = NIC_TX_BUFF_COUNT_TC4;	/* Not adjustable (TX port 1) */
-	prQM->au4CurrentTcResource[TC5_INDEX] = NIC_TX_BUFF_COUNT_TC5;
-	DBGLOG(QM, INFO, ("QM: NIC_TX_BUFF_COUNT_TC0 = %d\n", NIC_TX_BUFF_COUNT_TC0));
-	DBGLOG(QM, INFO, ("QM: NIC_TX_BUFF_COUNT_TC1 = %d\n", NIC_TX_BUFF_COUNT_TC1));
-	DBGLOG(QM, INFO, ("QM: NIC_TX_BUFF_COUNT_TC2 = %d\n", NIC_TX_BUFF_COUNT_TC2));
-	DBGLOG(QM, INFO, ("QM: NIC_TX_BUFF_COUNT_TC3 = %d\n", NIC_TX_BUFF_COUNT_TC3));
-	DBGLOG(QM, INFO, ("QM: NIC_TX_BUFF_COUNT_TC4 = %d\n", NIC_TX_BUFF_COUNT_TC4));
-	DBGLOG(QM, INFO, ("QM: NIC_TX_BUFF_COUNT_TC5 = %d\n", NIC_TX_BUFF_COUNT_TC5));
+	for (i = 0; i < TC_NUM; i++) {
+		prQM->au4CurrentTcResource[i] = prAdapter->rTxCtrl.rTc.aucMaxNumOfBuffer[i];
+		DBGLOG(QM, INFO, ("QM: TC%u has %u TX buffers\n", i,
+				 prQM->au4CurrentTcResource[i]));
+	}
 
 	/* 1 1 1 1 2 1 */
 	prQM->au4MinReservedTcResource[TC0_INDEX] = QM_MIN_RESERVED_TC0_RESOURCE;
@@ -644,8 +636,6 @@ VOID qmInit(IN P_ADAPTER_T prAdapter)
 	prQM->au4GuaranteedTcResource[TC5_INDEX] = QM_GUARANTEED_TC5_RESOURCE;
 
 	prQM->fgTcResourcePostAnnealing = FALSE;
-
-	ASSERT(QM_INITIAL_RESIDUAL_TC_RESOURCE < 64);
 #endif
 
 #if QM_TEST_MODE
@@ -2365,6 +2355,7 @@ VOID qmUpdateAverageTxQueLen(IN P_ADAPTER_T prAdapter)
 VOID qmReassignTcResource(IN P_ADAPTER_T prAdapter)
 {
 	INT_32 i4TotalResourceDemand = 0;
+	INT_32 i4ResidualAfterGuarantees = 0;
 	UINT_32 u4ResidualResource = 0;
 	UINT_32 i;
 	INT_32 ai4PerTcResourceDemand[TC_NUM];
@@ -2384,6 +2375,9 @@ VOID qmReassignTcResource(IN P_ADAPTER_T prAdapter)
 		/* Skip TC4, which is not adjustable */
 		if (i == TC4_INDEX)
 			continue;
+
+		i4ResidualAfterGuarantees += (INT_32)prQM->au4CurrentTcResource[i] -
+					    (INT_32)prQM->au4GuaranteedTcResource[i];
 
 		/*
 		   Define: extra_demand = average que_length (includes all station records) +
@@ -2464,13 +2458,8 @@ VOID qmReassignTcResource(IN P_ADAPTER_T prAdapter)
 	}
 	/* 4 <3> Case 2: Demand > Total Resource --> Guarantee a minimum amount of resource for each TC */
 	else {
-		/*
-		   u4ResidualResource means we at least need to keep
-		   QM_INITIAL_RESIDUAL_TC_RESOURCE available TC resources
-
-		   in 6628, u4ResidualResource = 26, max 28
-		 */
-		u4ResidualResource = QM_INITIAL_RESIDUAL_TC_RESOURCE;
+		/* Preserve this adapter's firmware TX buffer budget. */
+		u4ResidualResource = max(i4ResidualAfterGuarantees, 0);
 
 		/* 4 <3.1> Allocated resource amount  = minimum of (guaranteed, total demand) */
 		for (i = 0; i < TC_NUM; i++) {

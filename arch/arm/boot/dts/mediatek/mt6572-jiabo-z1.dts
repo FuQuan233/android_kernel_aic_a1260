@@ -310,8 +310,11 @@
 
 	wifi@180f0000 {
 		compatible = "mediatek,mt6572-wifi", "mediatek,WIFI";
-		reg = <0x180f0000 0x5c>;
+		reg = <0x180f0000 0x5c>, <0x11000100 0x38>;
+		reg-names = "hif", "gdma";
 		interrupts = <GIC_SPI 123 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&topckgen CLK_TOP_APDMA>;
+		clock-names = "wifi-dma";
 	};
 
 	lcdif_reset: reset-controller@14012010 {

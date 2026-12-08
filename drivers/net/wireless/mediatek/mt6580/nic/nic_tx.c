@@ -706,6 +706,7 @@ BOOLEAN nicTxReleaseResource(IN P_ADAPTER_T prAdapter, IN UINT_8 * aucTxRlsCnt)
 WLAN_STATUS nicTxResetResource(IN P_ADAPTER_T prAdapter)
 {
 	P_TX_CTRL_T prTxCtrl;
+	UINT_8 ucTc1Buffers = NIC_TX_BUFF_COUNT_TC1;
 
 	KAL_SPIN_LOCK_DECLARATION();
 
@@ -714,13 +715,17 @@ WLAN_STATUS nicTxResetResource(IN P_ADAPTER_T prAdapter)
 	ASSERT(prAdapter);
 	prTxCtrl = &prAdapter->rTxCtrl;
 
+	/* The MT6572 firmware has the original 20-buffer data queue. */
+	if (prAdapter->prGlueInfo->rHifInfo.ChipID == MTK_CHIP_ID_6572)
+		ucTc1Buffers = 20;
+
 	KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_TX_RESOURCE);
 
 	prTxCtrl->rTc.aucMaxNumOfBuffer[TC0_INDEX] = NIC_TX_BUFF_COUNT_TC0;
 	prTxCtrl->rTc.aucFreeBufferCount[TC0_INDEX] = NIC_TX_BUFF_COUNT_TC0;
 
-	prTxCtrl->rTc.aucMaxNumOfBuffer[TC1_INDEX] = NIC_TX_BUFF_COUNT_TC1;
-	prTxCtrl->rTc.aucFreeBufferCount[TC1_INDEX] = NIC_TX_BUFF_COUNT_TC1;
+	prTxCtrl->rTc.aucMaxNumOfBuffer[TC1_INDEX] = ucTc1Buffers;
+	prTxCtrl->rTc.aucFreeBufferCount[TC1_INDEX] = ucTc1Buffers;
 
 	prTxCtrl->rTc.aucMaxNumOfBuffer[TC2_INDEX] = NIC_TX_BUFF_COUNT_TC2;
 	prTxCtrl->rTc.aucFreeBufferCount[TC2_INDEX] = NIC_TX_BUFF_COUNT_TC2;

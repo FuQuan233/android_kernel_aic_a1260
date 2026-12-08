@@ -3025,7 +3025,6 @@ VOID nicRxSDIOAggReceiveRFBs(IN P_ADAPTER_T prAdapter)
 	UINT_32 u4RxAvailAggLen, u4CurrAvailFreeRfbCnt;
 	PUINT_8 pucSrcAddr;
 	P_HIF_RX_HEADER_T prHifRxHdr;
-	BOOLEAN fgResult = TRUE;
 	BOOLEAN fgIsRxEnhanceMode;
 	UINT_16 u2RxPktNum;
 #if CFG_SDIO_RX_ENHANCE
@@ -3131,9 +3130,9 @@ VOID nicRxSDIOAggReceiveRFBs(IN P_ADAPTER_T prAdapter)
 			HAL_READ_RX_PORT(prAdapter,
 					 rxNum,
 					 u4RxAggLength, prRxCtrl->pucRxCoalescingBufPtr, CFG_RX_COALESCING_BUFFER_SIZE);
-			if (!fgResult) {
+			if (HAL_TEST_FLAG(prAdapter, ADAPTER_FLAG_HW_ERR) || fgIsBusAccessFailed) {
 				DBGLOG(RX, ERROR, ("Read RX Agg Packet Error\n"));
-				continue;
+				return;
 			}
 
 			pucSrcAddr = prRxCtrl->pucRxCoalescingBufPtr;

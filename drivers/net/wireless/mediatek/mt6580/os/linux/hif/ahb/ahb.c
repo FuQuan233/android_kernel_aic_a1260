@@ -141,6 +141,9 @@
 ********************************************************************************
 */
 #include <linux/interrupt.h>
+#include <linux/dma-mapping.h>
+#include <linux/iopoll.h>
+#include <linux/mutex.h>
 /* #include <linux/kernel.h> */
 #include <linux/device.h>
 /* #include <linux/errno.h> */
@@ -166,6 +169,8 @@
 
 
 #include "gl_os.h"
+#include "precomp.h"
+#include "hif_gdma.h"
 
 #if defined(MT6620)
 #include "mt6620_reg.h"
@@ -1043,6 +1048,126 @@ BOOLEAN kalDevRegWrite(IN GLUE_INFO_T *GlueInfo, IN UINT_32 RegOffset, IN UINT_3
 
 static void HifAhbDmaEnhanceModeConf(IN GLUE_INFO_T *GlueInfo, UINT_32 BurstLen, UINT_32 PortId, UINT_32 TransByte);
 
+/* MT6572 connects the WLAN data FIFOs to APDMA general DMA channel 2. */
+struct mt6572_wlan_dma {
+	void __iomem *regs;
+	struct clk *clk;
+	struct mutex lock;
+	void *buf;
+	dma_addr_t addr;
+};
+
+#define MT6572_WLAN_DMA_SIZE ALIGN(max(CFG_COALESCING_BUFFER_SIZE, \
+				     CFG_RX_COALESCING_BUFFER_SIZE), 4)
+
+static int mt6572_wlan_dma_init(struct platform_device *pdev,
+			       struct resource *regs)
+{
+	struct device *dev = &pdev->dev;
+	struct mt6572_wlan_dma *dma;
+	int ret;
+
+	dma = devm_kzalloc(dev, sizeof(*dma), GFP_KERNEL);
+	if (!dma)
+		return -ENOMEM;
+	dma->regs = devm_ioremap_resource(dev, regs);
+	if (IS_ERR(dma->regs))
+		return PTR_ERR(dma->regs);
+	dma->clk = devm_clk_get_prepared(dev, "wifi-dma");
+	if (IS_ERR(dma->clk))
+		return PTR_ERR(dma->clk);
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+	dma->buf = dmam_alloc_coherent(dev, MT6572_WLAN_DMA_SIZE, &dma->addr,
+				       GFP_KERNEL);
+	if (!dma->buf)
+		return -ENOMEM;
+
+	mutex_init(&dma->lock);
+	platform_set_drvdata(pdev, dma);
+	dev_info(dev, "using MT6572 APDMA channel 2 for WLAN data\n");
+	return 0;
+}
+
+static bool mt6572_wlan_dma_xfer(GLUE_INFO_T *glue, struct mt6572_wlan_dma *dma,
+				u16 port, u32 target, u32 size, u8 *buf, bool tx)
+{
+	u32 fifo = HIF_DRV_BASE + port;
+	u32 transfer = ALIGN(size, 4);
+	u32 control, value;
+	int ret;
+
+	if (WARN_ON_ONCE(transfer > MT6572_WLAN_DMA_SIZE))
+		return false;
+
+	mutex_lock(&dma->lock);
+	ret = clk_enable(dma->clk);
+	if (ret)
+		goto unlock;
+
+	ret = readl_poll_timeout(dma->regs + AP_P_DMA_G_DMA_2_EN, value,
+				 !(value & ADH_CR_EN), 5, 20000);
+	if (ret)
+		goto reset;
+
+	if (tx) {
+		memcpy(dma->buf, buf, size);
+		memset(dma->buf + size, 0, transfer - size);
+	}
+
+	HifAhbDmaEnhanceModeConf(glue, HIF_BURST_4DW, target, transfer);
+	control = HIF_GDMA_BURST_4_8 << ADH_CR_BURST_LEN_OFFSET;
+	if (tx)
+		control |= ADH_CR_WADDR_FIX_EN |
+			   (HIF_GDMA_WRITE_2 << ADH_CR_WSIZE_OFFSET);
+	else
+		control |= ADH_CR_RADDR_FIX_EN |
+			   (HIF_GDMA_WRITE_2 << ADH_CR_RSIZE_OFFSET);
+
+	writel(control, dma->regs + AP_P_DMA_G_DMA_2_CON);
+	writel(ADH_CR_RATIO | HIF_GDMA_CONNECT_SET1 | (tx ? 0 : ADH_CR_DIR),
+	       dma->regs + AP_P_DMA_G_DMA_2_CONNECT);
+	writel(tx ? lower_32_bits(dma->addr) : fifo,
+	       dma->regs + AP_P_DMA_G_DMA_2_SRC_ADDR);
+	writel(tx ? fifo : lower_32_bits(dma->addr),
+	       dma->regs + AP_P_DMA_G_DMA_2_DST_ADDR);
+	writel(transfer, dma->regs + AP_P_DMA_G_DMA_2_LEN1);
+	writel(0, dma->regs + AP_P_DMA_G_DMA_2_INT_FLAG);
+	writel(ADH_CR_INTEN_FLAG_0, dma->regs + AP_P_DMA_G_DMA_2_INT_EN);
+	writel(ADH_CR_EN | ADH_CR_CONN_BUR_EN, dma->regs + AP_P_DMA_G_DMA_2_EN);
+	ret = readl_poll_timeout(dma->regs + AP_P_DMA_G_DMA_2_INT_FLAG, value,
+				 value & ADH_CR_FLAG_0, 5, 20000);
+	if (ret)
+		goto reset;
+	ret = readl_poll_timeout(dma->regs + AP_P_DMA_G_DMA_2_EN, value,
+				 !(value & ADH_CR_EN), 5, 2000);
+	if (ret)
+		goto reset;
+
+	if (!tx)
+		memcpy(buf, dma->buf, size);
+	goto disable;
+
+reset:
+	dev_err_ratelimited(glue->rHifInfo.Dev,
+			    "WLAN GDMA timeout on FIFO %#x, %u bytes\n", port, size);
+	writel(BIT(0), dma->regs + AP_P_DMA_G_DMA_2_RST);
+	if (readl_poll_timeout(dma->regs + AP_P_DMA_G_DMA_2_EN, value,
+			       !(value & ADH_CR_EN), 5, 2000)) {
+		writel(BIT(1), dma->regs + AP_P_DMA_G_DMA_2_RST);
+		usleep_range(1000, 2000);
+	}
+	writel(0, dma->regs + AP_P_DMA_G_DMA_2_RST);
+disable:
+	writel(0, dma->regs + AP_P_DMA_G_DMA_2_INT_EN);
+	writel(0, dma->regs + AP_P_DMA_G_DMA_2_INT_FLAG);
+	clk_disable(dma->clk);
+unlock:
+	mutex_unlock(&dma->lock);
+	return !ret;
+}
+
 /*----------------------------------------------------------------------------*/
 /*!
 * \brief Read device I/O port
@@ -1061,6 +1186,7 @@ BOOLEAN
 kalDevPortRead(IN GLUE_INFO_T *GlueInfo, IN UINT_16 Port, IN UINT_32 Size, OUT PUINT_8 Buf, IN UINT_32 MaxBufSize)
 {
 	GL_HIF_INFO_T *HifInfo;
+	struct mt6572_wlan_dma *dma;
 #if (CONF_MTK_AHB_DMA == 1)
 	MTK_WCN_HIF_DMA_CONF DmaConf;
 	UINT_32 LoopCnt;
@@ -1098,6 +1224,18 @@ kalDevPortRead(IN GLUE_INFO_T *GlueInfo, IN UINT_16 Port, IN UINT_32 Size, OUT P
 
 	ASSERT(Buf);
 	ASSERT(Size <= MaxBufSize);
+
+	if (!Size)
+		return TRUE;
+	if (Size > MaxBufSize)
+		return FALSE;
+	dma = dev_get_drvdata(HifInfo->Dev);
+	if (dma && (Port == MCR_WRDR0 || Port == MCR_WRDR1))
+		return mt6572_wlan_dma_xfer(GlueInfo, dma, Port,
+					   Port == MCR_WRDR0 ? HIF_TARGET_RXD0 : HIF_TARGET_RXD1,
+					   Size, Buf, false);
+	if (dma)
+		mutex_lock(&dma->lock);
 
 	/* Note: burst length should be equal to the one used in DMA */
 	if (Port == MCR_WRDR0)
@@ -1308,6 +1446,8 @@ kalDevPortRead(IN GLUE_INFO_T *GlueInfo, IN UINT_16 Port, IN UINT_32 Size, OUT P
 		}
 	}
 
+	if (dma)
+		mutex_unlock(&dma->lock);
 	return TRUE;
 
 }				/* end of kalDevPortRead() */
@@ -1330,6 +1470,7 @@ BOOLEAN
 kalDevPortWrite(IN GLUE_INFO_T *GlueInfo, IN UINT_16 Port, IN UINT_32 Size, IN PUINT_8 Buf, IN UINT_32 MaxBufSize)
 {
 	GL_HIF_INFO_T *HifInfo;
+	struct mt6572_wlan_dma *dma;
 #if (CONF_MTK_AHB_DMA == 1)
 	MTK_WCN_HIF_DMA_CONF DmaConf;
 	UINT_32 LoopCnt;
@@ -1376,6 +1517,16 @@ kalDevPortWrite(IN GLUE_INFO_T *GlueInfo, IN UINT_16 Port, IN UINT_32 Size, IN P
 	ASSERT(Size <= MaxBufSize);
 
 	HifTxCnt++;
+
+	if (!Size)
+		return TRUE;
+	if (Size > MaxBufSize)
+		return FALSE;
+	dma = dev_get_drvdata(HifInfo->Dev);
+	if (dma && (Port == MCR_WTDR0 || Port == MCR_WTDR1))
+		return mt6572_wlan_dma_xfer(GlueInfo, dma, Port,
+					   Port == MCR_WTDR0 ? HIF_TARGET_TXD0 : HIF_TARGET_TXD1,
+					   Size, Buf, true);
 
 	/* Note: burst length should be equal to the one used in DMA */
 	if (Port == MCR_WTDR0)
@@ -1997,6 +2148,7 @@ static int HifAhbMiscClose(IN struct inode *Inodep, IN struct file *Filp)
 /*----------------------------------------------------------------------------*/
 static int HifAhbPltmProbe(IN struct platform_device *PDev)
 {
+	struct resource *dma_regs;
 	int error;
 	/*
 	   TODO: reference codes
@@ -2024,6 +2176,12 @@ static int HifAhbPltmProbe(IN struct platform_device *PDev)
 	   return irq;
 	   }
 	 */
+	dma_regs = platform_get_resource_byname(PDev, IORESOURCE_MEM, "gdma");
+	if (dma_regs && device_is_compatible(&PDev->dev, "mediatek,mt6572-wifi")) {
+		error = mt6572_wlan_dma_init(PDev, dma_regs);
+		if (error)
+			return dev_err_probe(&PDev->dev, error, "cannot initialize WLAN GDMA\n");
+	}
 	HifAhbPDev = PDev;
 	error = device_init_wakeup(&PDev->dev, true);
 	if (error)
