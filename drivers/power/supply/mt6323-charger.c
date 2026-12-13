@@ -63,6 +63,7 @@
 #define MT6323_AUXADC_READY	BIT(15)
 #define MT6323_AUXADC_VALUE	GENMASK(14, 0)
 #define MT6323_AUXADC_VREF_MV	1800
+#define MT6323_BATTERY_FALLBACK_TEMP	250 /* 25 C, in tenths of a degree */
 
 /* Charging temperature limits in tenths of a degree Celsius. */
 #define Z1_CHARGE_MIN_TEMP	50
@@ -297,14 +298,14 @@ static int mt6323_charger_check(struct mt6323_charger *chg,
 	}
 
 	sample->ntc_mv = mt6323_adc_read(chg->map, 5, MT6323_AUXADC_ADC3, 1);
-	if (sample->ntc_mv < 0)
-		return sample->ntc_mv;
 	sample->charging = chg->charge_enabled;
 	count = !chg->gauge.ready ? 5 : sample_due ? 15 : 1;
 	ret = mt6323_battery_read_voltage(chg, sample, count);
 	if (ret)
 		return ret;
 	sample->valid = sample->voltage_mv >= 2500 && sample->voltage_mv <= 4500;
+	if (sample->ntc_mv < 0)
+		return sample->ntc_mv;
 	if (!chg->online || chg->voltage_fault)
 		return 0;
 
@@ -321,7 +322,7 @@ static int mt6323_charger_check(struct mt6323_charger *chg,
 	if (!sample->valid || (input & MT6323_VCDT_HV_DET))
 		return 0;
 
-	if (!sample->ntc_mv || sample->ntc_mv >= MT6323_AUXADC_VREF_MV)
+	if (!mt6323_gauge_ntc_valid(sample->ntc_mv))
 		return 0;
 	temp = mt6323_gauge_temp(sample->ntc_mv);
 	if (temp < Z1_CHARGE_MIN_TEMP || temp > Z1_CHARGE_MAX_TEMP)
@@ -415,7 +416,7 @@ static void mt6323_battery_update(struct mt6323_charger *chg,
 	struct mt6323_gauge *gauge = &chg->gauge;
 	time64_t boot_now = ktime_get_boottime_seconds();
 	time64_t sleep_sec;
-	int ocv, anchor, spread, temp = 250;
+	int ocv, anchor, spread, temp = MT6323_BATTERY_FALLBACK_TEMP;
 	u8 soc;
 	int ret;
 
@@ -429,7 +430,7 @@ static void mt6323_battery_update(struct mt6323_charger *chg,
 		goto out;
 	}
 
-	if (sample->ntc_mv > 0 && sample->ntc_mv < MT6323_AUXADC_VREF_MV)
+	if (mt6323_gauge_ntc_valid(sample->ntc_mv))
 		temp = mt6323_gauge_temp(sample->ntc_mv);
 	else
 		chg->battery_health = POWER_SUPPLY_HEALTH_UNKNOWN;
@@ -742,8 +743,11 @@ static int mt6323_battery_get_property(struct power_supply *psy,
 		val->intval = chg->sample.voltage_mv * 1000;
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
-		if (chg->sample.ntc_mv <= 0 || chg->sample.ntc_mv >= MT6323_AUXADC_VREF_MV)
+		if (!chg->sample.present)
 			ret = -ENODATA;
+		else if (!mt6323_gauge_ntc_valid(chg->sample.ntc_mv))
+			/* Report a fallback while charging still requires a valid NTC sample. */
+			val->intval = MT6323_BATTERY_FALLBACK_TEMP;
 		else
 			val->intval = mt6323_gauge_temp(chg->sample.ntc_mv);
 		break;

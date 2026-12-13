@@ -47,6 +47,19 @@ static int mt6323_gauge_lerp(int x, int x0, int x1, int y0, int y1)
 	return y0 + (x - x0) * (y1 - y0) / (x1 - x0);
 }
 
+#define MT6323_NTC_VREF_MV	1800
+#define MT6323_NTC_PULL_UP_OHMS	16900
+#define MT6323_NTC_PULL_DOWN_OHMS	27000
+
+static bool mt6323_gauge_ntc_valid(int mv)
+{
+	/* An open NTC leaves only the board's pull-up and pull-down divider. */
+	const int open_mv = MT6323_NTC_VREF_MV * MT6323_NTC_PULL_DOWN_OHMS /
+			    (MT6323_NTC_PULL_UP_OHMS + MT6323_NTC_PULL_DOWN_OHMS);
+
+	return mv > 0 && mv < open_mv;
+}
+
 static int mt6323_gauge_temp(int mv)
 {
 	static const int ntc[] = {
@@ -56,10 +69,10 @@ static int mt6323_gauge_temp(int mv)
 	int parallel, ohms, i;
 
 	/* BSP 10 kOhm NTC with 16.9 kOhm pull-up and 27 kOhm pull-down. */
-	parallel = 16900 * mv / (1800 - mv);
-	if (parallel >= 27000)
+	parallel = MT6323_NTC_PULL_UP_OHMS * mv / (MT6323_NTC_VREF_MV - mv);
+	if (parallel >= MT6323_NTC_PULL_DOWN_OHMS)
 		return -200;
-	ohms = parallel * 27000 / (27000 - parallel);
+	ohms = parallel * MT6323_NTC_PULL_DOWN_OHMS / (MT6323_NTC_PULL_DOWN_OHMS - parallel);
 	if (ohms >= ntc[0])
 		return -200;
 	for (i = 1; i < ARRAY_SIZE(ntc); i++) {
