@@ -68,6 +68,8 @@
 /* Charging temperature limits in tenths of a degree Celsius. */
 #define Z1_CHARGE_MIN_TEMP	50
 #define Z1_CHARGE_MAX_TEMP	400
+#define Z1_BATTERY_MIN_MV	2500
+#define Z1_BATTERY_MAX_MV	4500
 #define Z1_PRECHARGE_MIN_MV	2900
 #define Z1_PRECHARGE_MAX_MV	3400
 #define Z1_CHARGE_CEILING_MV	4250
@@ -131,6 +133,7 @@ struct mt6323_charger {
 	enum mt6323_charge_stage stage;
 	enum power_supply_charge_type charge_type;
 	bool online;
+	bool battery_seen_off_usb;
 	bool cc_relaxing;
 	bool charge_enabled;
 	bool firmware_charge;
@@ -291,9 +294,27 @@ static int mt6323_charger_check(struct mt6323_charger *chg,
 		return ret;
 	sample->present = !(baton & MT6323_BATON_UNDET);
 	if (!sample->present) {
-		sample->valid = true;
 		if (chg->stage != MT6323_CHARGE_TIMEOUT)
 			chg->stage = MT6323_CHARGE_PRE;
+
+		/*
+		 * BATON senses the NTC. VBAT can establish battery presence
+		 * for reporting on battery power, or corroborate an earlier
+		 * observation after USB insertion. Never use this to charge.
+		 */
+		if (chg->charge_enabled)
+			return 0;
+		if (!chg->online || chg->battery_seen_off_usb) {
+			ret = mt6323_battery_read_voltage(chg, sample, 5);
+			if (ret)
+				return ret;
+			sample->present = sample->voltage_min_mv >= Z1_BATTERY_MIN_MV &&
+					  sample->voltage_peak_mv <= Z1_BATTERY_MAX_MV;
+			chg->battery_seen_off_usb = sample->present;
+			if (!sample->present)
+				sample->voltage_mv = 0;
+		}
+		sample->valid = true;
 		return 0;
 	}
 
@@ -303,7 +324,10 @@ static int mt6323_charger_check(struct mt6323_charger *chg,
 	ret = mt6323_battery_read_voltage(chg, sample, count);
 	if (ret)
 		return ret;
-	sample->valid = sample->voltage_mv >= 2500 && sample->voltage_mv <= 4500;
+	sample->valid = sample->voltage_mv >= Z1_BATTERY_MIN_MV &&
+			sample->voltage_mv <= Z1_BATTERY_MAX_MV;
+	if (!chg->online)
+		chg->battery_seen_off_usb = sample->valid;
 	if (sample->ntc_mv < 0)
 		return sample->ntc_mv;
 	if (!chg->online || chg->voltage_fault)
